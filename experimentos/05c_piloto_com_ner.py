@@ -1,42 +1,14 @@
 """
-Experimento 5c (piloto): um modelo treinado para a etapa 1.
+Experimento 5c (piloto): o BioBERTpt marca os conceitos, e o modelo de linguagem os liga.
 
-No experimento 5b, o modelo de linguagem ligou bem os conceitos quando recebeu
-a lista dos anotadores (48% das relações anotadas), mas foi fraco para fazer a
-lista sozinho (27%). Aqui, quem faz a lista é um modelo pequeno treinado com as
-anotações do SemClinBr para marcar os conceitos no texto (reconhecimento de
-entidades): o BioBERTpt (pucpr/biobertpt-all), um BERT para português clínico
-e biomédico, do mesmo grupo de pesquisa que criou o SemClinBr. Ele é treinado
-nas notas que não estão no piloto (90% para treinar, 10% para escolher a
-época) e avaliado nas mesmas 20 notas dos experimentos 5 e 5b. As categorias
-são os grupos do experimento 5b, mais "abreviatura" para os conceitos marcados
-só como abreviatura, sem tipo; quando um conceito tem tipos de grupos
-diferentes, vale o primeiro grupo na ordem do experimento 5b.
+As posições das anotações contam as quebras de linha CRLF do arquivo; por isso o texto da nota é lido direto dele, e não
+pelo leitor de XML, que as troca por LF.
 
-A etapa 2 é a mesma da versão com categorias do experimento 5b: o modelo de
-linguagem liga os conceitos da lista.
-
-O script tem duas partes, porque o treino usa o PyTorch do ambiente conda do
-WSL e a etapa 2 usa o Ollama do Windows, que o WSL não alcança:
-  treinar   treina o modelo, faz as listas das 20 notas e mede a etapa 1
-  ligar     manda cada lista para o modelo de linguagem e mede as relações
-
-Posições das anotações: os arquivos usam quebras de linha CRLF e as posições
-contam os dois caracteres, mas o leitor de XML troca CRLF por LF, o que
-desloca as posições. Por isso o texto da nota é lido direto do arquivo. As
-anotações cuja posição não bate com o texto são procuradas perto dela; as que
-não aparecem ficam de fora (o script conta quantas).
-
-Saídas:
-  results/experimento5c_ner.json     (não versionado)
-  ~/tcc_modelos/experimento5c_ner    (o modelo treinado, fora do repositório)
+Saídas: results/experimento5c_ner.json e ~/tcc_modelos/experimento5c_ner
 
 Uso:
-    # no WSL, no ambiente conda do projeto, com o pacote transformers instalado
-    conda activate tcc_graphs
-    python experimentos/05c_piloto_com_ner.py treinar
-    # no Windows, com o Ollama rodando e o qwen2.5:7b baixado
-    python experimentos/05c_piloto_com_ner.py ligar
+    python experimentos/05c_piloto_com_ner.py treinar    # ambiente conda
+    python experimentos/05c_piloto_com_ner.py ligar      # com o Ollama rodando e o qwen2.5:7b baixado
 """
 import argparse
 import glob

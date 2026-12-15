@@ -1,44 +1,20 @@
 """
-Experimento 6: TransE, ComplEx e RotatE no grafo do texto (5g).
+Experimento 6: TransE, ComplEx e RotatE no grafo extraído do texto (experimento 5g).
 
-Os experimentos 1 a 4 usaram o grafo das anotações do SemClinBr, que só tem dois tipos de relação
-(associated_with e negation_of). O experimento 5g montou outro grafo a partir do texto das 998 notas, com
-cinco tipos: trata, tem_resultado, localizado_em, nega e associado_a. Aqui os mesmos modelos são treinados e
-avaliados nesse grafo, com o mesmo código e o mesmo protocolo do experimento 1 na grade ampliada (o
-modo_completo do 01_retreino_kge.py):
-  1. divisão das triplas em treino, validação e teste (80/10/10, semente 42);
-  2. seleção da configuração de cada modelo pela validação (semente 0, até 300 épocas, parada antecipada);
-  3. avaliação final da configuração escolhida com as sementes 0 a 4, no teste filtrado, no total e por
-     tipo de relação.
-Só muda o grafo. A referência de popularidade é a do experimento 1c, calculada na divisão de cada grafo.
+Repete o protocolo do experimento 1 (grade ampliada) e a referência do 1c nos grafos completo e filtrado e, no fim, compara
+os dois com o grafo das anotações.
 
-Os dois grafos do 5g (results/experimento5g/prontas/):
-  completo  todas as ligações entre conceitos (grafo_completo.tsv)
-  filtrado  só as ligações que respeitam as regras de categoria do experimento 5b (grafo_filtrado.tsv)
+Saídas:
+    results/experimento6_<grafo>_resultados.json
+    results/experimento6_<grafo>_vetores/
+    results/experimento6_comparacao.json
 
-O MRR de grafos diferentes não se compara direto: o número de entidades e a concentração das ligações
-mudam a dificuldade. Por isso cada grafo tem as suas referências (acaso e popularidade), e a pergunta é
-quanto cada modelo fica acima delas no próprio grafo. O script também conta as triplas do teste cuja
-inversa (destino, tipo, origem) está no treino: um modelo que só aprende que a relação vale nos dois
-sentidos já acerta essas.
-
-No fim, mostra lado a lado o grafo das anotações (com os resultados já salvos dos experimentos 1, grade
-ampliada, e 1c) e os grafos do 5g.
-
-Saídas (não versionadas), para cada grafo:
-  results/experimento6_<grafo>_resultados.json   o JSON do experimento 1, mais o grafo, as inversas e a
-                                                 referência de popularidade
-  results/experimento6_<grafo>_vetores/*.npz     vetores das entidades de cada modelo e semente
-e a comparação do fim, com o grafo das anotações:
-  results/experimento6_comparacao.json           tamanho, inversas, referências e resumo de cada grafo
-
-Uso, no ambiente conda do projeto (no WSL):
-    conda activate tcc_graphs
-    python experimentos/06_embeddings_grafo_5g.py --rapido            # testa o código e estima o tempo
-    python experimentos/06_embeddings_grafo_5g.py                     # os dois grafos, depois a comparação
-    python experimentos/06_embeddings_grafo_5g.py --grafos filtrado   # um grafo só
-    python experimentos/06_embeddings_grafo_5g.py --retomar           # continua uma rodada interrompida
-    python experimentos/06_embeddings_grafo_5g.py --comparar          # só a comparação, com o que já foi salvo
+Uso (ambiente conda):
+    python experimentos/06_embeddings_grafo_5g.py
+    python experimentos/06_embeddings_grafo_5g.py --grafos filtrado    # um grafo só
+    python experimentos/06_embeddings_grafo_5g.py --retomar            # continua uma rodada interrompida
+    python experimentos/06_embeddings_grafo_5g.py --comparar           # só a comparação
+    python experimentos/06_embeddings_grafo_5g.py --rapido             # testa o código e estima o tempo
 """
 import argparse
 import collections

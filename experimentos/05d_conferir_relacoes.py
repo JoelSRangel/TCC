@@ -1,39 +1,17 @@
 """
-Experimento 5d: conferência à mão de uma amostra das relações do grafo do texto.
+Experimento 5d: conferência à mão de uma amostra das relações extraídas.
 
-As anotações do SemClinBr marcam só parte das relações de cada nota: a maioria
-das relações que o modelo de linguagem criou no experimento 5d não está nelas
-e pode estar certa ou errada. Para saber quantas estão certas, uma pessoa lê o
-trecho da nota de cada relação de uma amostra sorteada e diz se a relação está
-certa.
+Sorteia 100 relações do grafo filtrado e 100 das que só estão no completo, misturadas numa planilha. Na coluna "certa?":
+    s  certa
+    i  certa, com a direção trocada
+    t  os termos se relacionam, mas o tipo está errado
+    n  errada
+    (em branco: não sei)
 
-A amostra tem 100 relações do grafo filtrado e 100 das que só estão no grafo
-completo, sorteadas entre as das notas fora do piloto e misturadas, para quem
-confere não saber de qual grafo veio cada uma. A medida do grafo completo pesa
-cada grupo pelo tamanho dele no grafo. Como a ordem é sorteada, as primeiras
-linhas da planilha já são uma amostra menor dos dois grupos.
-
-Na coluna "certa?" da planilha:
-  s   certa: a nota diz isso, do jeito que está escrito
-  i   certa, mas ao contrário (por exemplo, "120/80 → tem valor → PA")
-  t   os dois termos têm a ver um com o outro, mas o tipo da ligação está errado
-  n   errada: a nota não diz isso, ou um dos termos não está na nota
-  (em branco: não sei)
-No grafo filtrado, as relações de direção trocada entram invertidas; para elas,
-a resposta que conta como certa nesse grafo é a i.
-
-O script tem duas partes:
-  sortear    monta a planilha (não escreve por cima de uma que já existe)
-  conferir   lê a planilha preenchida e mede quantas relações estão certas
-
-Saídas (não versionadas):
-  results/experimento5d_relacoes_para_conferir.csv    a planilha, que abre no Excel
-  results/experimento5d_relacoes_para_conferir.json   de onde veio cada linha
-  results/experimento5d_conferencia.json              as medidas
+Saídas: results/experimento5d_relacoes_para_conferir (.csv e .json) e results/experimento5d_conferencia.json
 
 Uso:
-    python experimentos/05d_conferir_relacoes.py sortear
-    # preencha a coluna "certa?" no Excel e salve, mantendo o formato CSV
+    python experimentos/05d_conferir_relacoes.py sortear     # não sobrescreve uma planilha que já existe
     python experimentos/05d_conferir_relacoes.py conferir
 """
 import argparse

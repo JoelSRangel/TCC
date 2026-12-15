@@ -1,29 +1,12 @@
 """
-Experimento 1c: os modelos superam uma referência de popularidade?
+Experimento 1c: referência de popularidade para a predição de links.
 
-O acaso (MRR de 0,0012) é uma referência fraca: neste grafo, poucas
-entidades concentram muitas ligações. Uma regra simples, sem nenhum
-treino, como "para prever o destino de uma relação, ordene as entidades
-pelo número de vezes que já foram destino dessa relação no treino", já
-pode acertar muito mais.
+Ordena as entidades pelo número de vezes que ocuparam aquela posição, naquela relação, no treino
+(MarginalDistributionBaseline, do PyKEEN). Usa a divisão e a avaliação do experimento 1 e não tem sementes.
 
-Este script avalia essa referência de popularidade, pronta no PyKEEN
-(MarginalDistributionBaseline, só com a frequência por relação): para
-cada tripla do teste, ordena as entidades pelo número de vezes que cada
-uma ocupou aquela posição (origem ou destino) daquela relação no treino.
-A divisão das triplas e a avaliação são as mesmas do experimento 1 (teste
-filtrado pelas triplas de treino e de validação; no total, por tipo de
-relação e por lado).
+Saída: results/experimento1c_popularidade.json
 
-Não há treino nem sementes: o resultado é determinístico. No fim, mostra
-lado a lado os modelos treinados no experimento 1 (grade ampliada).
-
-Saída (não versionada):
-  results/experimento1c_popularidade.json
-
-Uso, no ambiente conda do projeto (no WSL):
-    conda activate tcc_graphs
-    python experimentos/01c_referencia_popularidade.py
+Uso (ambiente conda): python experimentos/01c_referencia_popularidade.py
 """
 import importlib.util
 import json
@@ -55,8 +38,7 @@ def linha(nome, m):
 
 
 def avaliar_referencias(treino, validacao, teste):
-    """Cada referência de REFERENCIAS no teste, avaliada como os modelos do experimento 1 (o 6 usa
-    a mesma função nos grafos do 5g)."""
+    """Cada referência de REFERENCIAS no teste, avaliada como os modelos do experimento 1."""
     resultados = {}
     for nome, parametros in REFERENCIAS.items():
         modelo = MarginalDistributionBaseline(triples_factory=treino, **parametros)

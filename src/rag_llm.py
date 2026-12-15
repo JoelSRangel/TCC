@@ -1,8 +1,3 @@
-"""
-Cliente minimo para o Ollama local (item 8 -- prototipo de RAG). Usa a API
-HTTP nativa do Ollama (/api/generate) em vez do pacote `ollama` para nao
-adicionar mais uma dependencia ao ambiente -- so precisa de `requests`.
-"""
 import requests
 
 PROMPT_TEMPLATE = """Voce e um assistente de apoio a pesquisa clinica. Responda \
@@ -29,11 +24,7 @@ Resposta:"""
 
 
 def gerar_resposta(pergunta, contexto, modelo="llama3.2", host="http://localhost:11434", timeout=120):
-    """
-    Chama o endpoint /api/generate do Ollama local. Lanca RuntimeError com
-    mensagem amigavel se o Ollama nao estiver rodando ou o modelo nao
-    tiver sido baixado (ollama pull <modelo>).
-    """
+    """Resposta do modelo de linguagem, pela API do Ollama."""
     prompt = PROMPT_TEMPLATE.format(
         contexto=contexto if contexto else "(nenhum conceito do grafo foi reconhecido na pergunta)",
         pergunta=pergunta,
@@ -47,14 +38,11 @@ def gerar_resposta(pergunta, contexto, modelo="llama3.2", host="http://localhost
         resposta.raise_for_status()
     except requests.exceptions.ConnectionError as e:
         raise RuntimeError(
-            f"Nao foi possivel conectar ao Ollama em {host}. Ele esta rodando? "
-            "(instale em https://ollama.com/download; no Windows ele roda como servico "
-            "automaticamente depois de instalado)"
+            f"Não foi possível conectar ao Ollama em {host}. Ele está rodando?"
         ) from e
     except requests.exceptions.HTTPError as e:
         raise RuntimeError(
-            f"Ollama retornou erro ao usar o modelo '{modelo}'. Ele foi baixado? "
-            f"(comando: 'ollama pull {modelo}')"
+            f"O Ollama não conseguiu usar o modelo '{modelo}'. Ele foi baixado? (ollama pull {modelo})"
         ) from e
 
     corpo = resposta.json()

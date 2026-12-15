@@ -1,34 +1,20 @@
 """
-Experimento 5f: bancada de testes da extração das relações.
+Experimento 5f: comparação dos modelos de linguagem na extração das relações, em 50 notas.
 
-Depois do 5d e do teste do 5e, a dúvida era onde está o problema da extração: no jeito de pedir, no modelo de
-linguagem ou na falta de uma camada a mais. Aqui cada forma muda uma coisa de cada vez e todas são medidas do
-mesmo jeito do 5e, nas mesmas 50 notas de teste da parte 1 e com as mesmas listas de conceitos (marcadas pelo
-modelo de conceitos que não viu a parte 1):
-  1a  qwen2.5:7b (o modelo do 5d) com os 5 tipos escolhidos depois do 5d (sem dose, valor e tempo)
-  1b  o mesmo, com duas notas anotadas do SemClinBr como exemplo no pedido
-  2   qwen3.5:9b, com o pedido do 1b
-  3a  gemma4:e4b, com o pedido do 1b
-  3b  medgemma:4b (treinado para medicina), com o pedido do 1b
-  4   qwen3.5:27b, com o pedido do 1b (não cabe na placa de vídeo; roda quase todo no processador)
-  5-X a forma X, mais uma segunda leitura: o mesmo modelo relê cada relação e diz se a nota a afirma
-  6   qwen3.5:35b-a3b, com o pedido do 1b (do tipo MoE: tem 35 bilhões de parâmetros, mas usa uns 3 bilhões
-      para cada palavra; testado depois dos outros, para ver se tem a qualidade do 27b sendo mais rápido)
+Formas:
+    1a   qwen2.5:7b, sem exemplos no pedido      3b   medgemma:4b
+    1b   qwen2.5:7b, com duas notas de exemplo   4    qwen3.5:27b
+    2    qwen3.5:9b                              6    qwen3.5:35b-a3b
+    3a   gemma4:e4b                              5-X  a forma X com uma segunda leitura de cada relação
+As formas 2 a 6 usam o pedido da 1b.
 
-Como só ficam os 5 tipos, os conceitos de valor e de tempo saem da lista que vai no pedido. Os exemplos são as
-notas 9596 e 9792 (da parte 2, curtas e com os 5 tipos), com as relações anotadas entre conceitos, cada uma
-com o tipo dado pelas categorias dos dois conceitos (como no 5e). As notas longas vão em pedaços, como no 5d.
-Os modelos que pensam antes de responder rodam sem pensar, como os outros.
+Saídas:
+    results/experimento5f/<forma>.jsonl
+    results/experimento5f_resultados.json
+    results/experimento5f_trata_para_conferir (.csv e .json)
 
-Saídas (não versionadas):
-  results/experimento5f/<forma>.jsonl             relações de cada nota, uma linha por nota
-  results/experimento5f_resultados.json           medidas
-  results/experimento5f_trata_para_conferir.csv   amostra das relações "trata" de cada forma, para conferir à
-  results/experimento5f_trata_para_conferir.json  mão (as anotações quase não têm "trata")
-
-Uso (no Windows, com o Ollama rodando):
-    python experimentos/05f_bancada_de_extracao.py rodar 1b       # continua de onde parou
-    python experimentos/05f_bancada_de_extracao.py rodar 5-1b     # a segunda leitura da forma 1b
+Uso (com o Ollama rodando):
+    python experimentos/05f_bancada_de_extracao.py rodar 1b    # continua de onde parou
     python experimentos/05f_bancada_de_extracao.py medir
     python experimentos/05f_bancada_de_extracao.py amostra
 """
@@ -319,9 +305,7 @@ def carregar_o_modelo(modelo, host, sem_pensar):
 
 
 def ligar_nota(n, modelo, host, sem_pensar, com_exemplos):
-    """Os campos do registro de uma nota: as relações de todos os pedidos dela, sem repetir as que outro pedaço da
-    mesma nota já deu, as respostas cruas, se alguma veio cortada e os tokens. Uma nota sem conceitos (fora os
-    valores e os tempos) não vai para o modelo."""
+    """Os campos do registro de uma nota: relações sem repetição, respostas cruas, se alguma veio cortada e os tokens."""
     if not any(c["categoria"] not in ligacoes.LITERAIS for c in n["lista"]):
         return {"pedidos": 0, "relacoes": [], "respostas": [], "cortada": False, "tokens": 0}
     prompts, extraidas, vistas, cruas, cortada, tokens = pedidos(n, com_exemplos), [], set(), [], False, 0
@@ -484,11 +468,8 @@ def chave_do_trata(nota, r):
 
 
 def amostra():
-    """A planilha com até TRATA_POR_FORMA relações "trata" de cada forma (e do qwen no 5d), misturadas, para
-    conferir à mão; as respostas seguem as letras da conferência do 5d (05d_conferir_relacoes.py). A mesma relação
-    sorteada em mais de uma forma vira uma linha só. As formas com segunda leitura não têm sorteio próprio: as
-    relações delas são parte das da forma de base, e as linhas da base que a segunda leitura manteve já são uma
-    amostra delas (veja medir_trata)."""
+    """A planilha com até TRATA_POR_FORMA relações "trata" de cada forma, misturadas, para conferir à mão com as letras
+    de 05d_conferir_relacoes.py."""
     if os.path.exists(PLANILHA_TRATA):
         sys.exit(f"{os.path.relpath(PLANILHA_TRATA, RAIZ)} já existe e pode ter respostas.")
     notas = {n["arquivo"]: n for n in notas_de_teste()}
@@ -520,9 +501,8 @@ def amostra():
 
 
 def medir_trata():
-    """Quantas relações "trata" de cada forma a pessoa marcou como certas (s) na planilha, se ela foi preenchida.
-    Numa forma com segunda leitura contam as linhas da forma de base que ela manteve; as que ela tirou aparecem à
-    parte ("tiradas"), para ver se ela tira as erradas."""
+    """Quantas relações "trata" de cada forma foram marcadas como certas na planilha. Numa forma com segunda leitura,
+    contam as da forma de base que ela manteve."""
     if not (os.path.exists(PLANILHA_TRATA) and os.path.exists(AMOSTRA_TRATA)):
         return None
     with open(AMOSTRA_TRATA, encoding="utf-8") as f:

@@ -1,30 +1,28 @@
 """
-Números e tabelas que vão para o texto do TCC, lidos dos resultados salvos em results/.
-
-Cada parte do texto tem uma função aqui. O script só lê os resultados dos experimentos e mostra os valores já no
-formato das tabelas do texto (LaTeX), para conferir antes de levar ao texto. Não precisa do ambiente conda.
+Tabelas e números do capítulo de resultados, lidos de results/ e mostrados no formato do texto.
 
 Uso:
-    python -X utf8 analises/tabelas_do_texto.py parte1    # a comparação das técnicas (experimentos 1, 1b e 1c)
-    python -X utf8 analises/tabelas_do_texto.py parte2    # agrupamento e vizinho mais próximo (experimentos 3 e 3b)
-    python -X utf8 analises/tabelas_do_texto.py parte3    # o grafo extraído do texto (experimentos 5 a 5g e 6)
-    python -X utf8 analises/tabelas_do_texto.py parte4    # os usos e o guia (experimentos 4, 4b, 7, 8 e 9)
+    python analises/tabelas_do_texto.py parte1    # comparação das técnicas (experimentos 1, 1b e 1c)
+    python analises/tabelas_do_texto.py parte2    # agrupamento e vizinho mais próximo (3 e 3b)
+    python analises/tabelas_do_texto.py parte3    # grafo extraído do texto (5 a 5g e 6)
+    python analises/tabelas_do_texto.py parte4    # usos e guia (4, 4b, 7, 8 e 9)
 """
 import collections
 import json
 import os
 import sys
 
-RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+import corpus
+
 MODELOS = ("TransE", "TransE-128", "ComplEx", "RotatE")
 METRICAS = ("MRR", "Hits@1", "Hits@3", "Hits@10")
 PERDAS = {"marginranking": "margem", "softplus": "softplus", "nssa": "adversarial (NSSA)"}
-# Tabela de resultados preliminares do texto (treino de 10 épocas, sem busca de configuração)
+# MRR da fase inicial (analises/resultados_preliminares.py)
 PRELIMINAR = {"TransE": 0.0048, "ComplEx": 0.0013, "RotatE": 0.0357}
 
 
 def ler(nome):
-    with open(os.path.join(RAIZ, "results", nome), encoding="utf-8") as f:
+    with open(os.path.join(corpus.RAIZ, "results", nome), encoding="utf-8") as f:
         return json.load(f)
 
 
@@ -137,33 +135,13 @@ def parte2():
         print(f"   {m}: vizinho equivalente ou ligado à própria entidade: {n(100 * (r['equivalentes']['fracao'] + r['ligadas entre si']['fracao']), 1)}%")
 
 
-def triplas_das_anotacoes():
-    """As arestas do grafo das anotações, com a mesma chave dos experimentos 1 a 4 (texto normalizado + categoria)."""
-    import glob
-    import xml.etree.ElementTree as ET
-
-    def chave(texto, tag):
-        return " ".join((texto or "").strip().upper().split()) + "|" + str(tag)
-
-    triplas = set()
-    for arquivo in sorted(glob.glob(os.path.join(RAIZ, "data", "raw", "*.xml"))):
-        raiz = ET.parse(arquivo).getroot()
-        local = {a.get("id"): chave(a.get("text"), a.get("tag")) for a in raiz.findall(".//annotation")}
-        for rel in raiz.findall(".//rel"):
-            origem, destino = local.get(rel.get("annotation1")), local.get(rel.get("annotation2"))
-            if origem and destino:
-                triplas.add((origem, rel.get("reltype"), destino))
-    return triplas
-
-
 def triplas_do_tsv(nome):
-    with open(os.path.join(RAIZ, "results", "experimento5g", "prontas", nome), encoding="utf-8") as f:
+    with open(os.path.join(corpus.RAIZ, "results", "experimento5g", "prontas", nome), encoding="utf-8") as f:
         return {tuple(l.rstrip("\r\n").split("\t")) for l in f if l.strip()}
 
 
 def estrutura(triplas):
     """Entidades, arestas, tipos, vizinhos e componentes conexos, contando as ligações sem direção."""
-    import collections
     vizinhos, arestas = collections.defaultdict(set), collections.Counter()
     for o, _, d in triplas:
         arestas[o] += 1
@@ -214,7 +192,9 @@ def parte3():
               f"época escolhida {p['epoca_escolhida']}, {n(p['minutos'], 0)} min")
     m = g5d["marcacao"]["sem o piloto"]
     for versao, x in m.items():
-        print(f"   {versao}: F1 com posição e categoria {n(100 * x['posicao_e_categoria']['f1'], 1)}%;"
+        pc = x["posicao_e_categoria"]
+        print(f"   {versao}: F1 com posição e categoria {n(100 * pc['f1'], 1)}%"
+              f" (precisão {n(100 * pc['precisao'], 1)}%, revocação {n(100 * pc['revocacao'], 1)}%);"
               f" só posição {n(100 * x['so_posicao']['f1'], 1)}%")
     e1 = g5d["etapa_1"]["sem o piloto"]
     print(f"   {e1['notas']} notas; {n(e1['conceitos_listados_por_nota'], 1)} conceitos por nota; a lista contém"
@@ -241,7 +221,7 @@ def parte3():
     print(f"   tempo do qwen3.5:27b nas 998 notas: {n(horas, 1)} h ({n(60 * horas / 998, 1)} min por nota)")
 
     print("\n== Estrutura dos grafos (calculada aqui, com as ligações sem direção)")
-    grafos = {"anotações": triplas_das_anotacoes(), "extraído, completo": triplas_do_tsv("grafo_completo.tsv"),
+    grafos = {"anotações": corpus.triplas(), "extraído, completo": triplas_do_tsv("grafo_completo.tsv"),
               "extraído, filtrado": triplas_do_tsv("grafo_filtrado.tsv")}
     for nome, triplas in grafos.items():
         s = estrutura(triplas)
@@ -383,5 +363,5 @@ PARTES = {"parte1": parte1, "parte2": parte2, "parte3": parte3, "parte4": parte4
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
     if len(sys.argv) != 2 or sys.argv[1] not in PARTES:
-        sys.exit(f"Uso: python -X utf8 analises/tabelas_do_texto.py [{' | '.join(PARTES)}]")
+        sys.exit(f"Uso: python analises/tabelas_do_texto.py [{' | '.join(PARTES)}]")
     PARTES[sys.argv[1]]()

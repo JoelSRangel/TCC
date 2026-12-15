@@ -1,51 +1,18 @@
 """
-Experimento 7: sugerir diagnósticos para uma nota nova.
+Experimento 7: sugestão de diagnósticos para uma nota nova.
 
-Este é o uso dos modelos de vetores na vida real. A clínica treina o modelo com as notas que já tem e, quando chega
-uma nota nova, o sistema mostra ao médico uma lista de diagnósticos a considerar:
-  1. o BioBERTpt (experimento 5d) marca os conceitos da nota;
-  2. ficam os sinais, sintomas, exames, medicamentos e procedimentos que a nota não nega;
-  3. o modelo dá uma pontuação a cada doença que conhece, a partir desses conceitos;
-  4. as 10 doenças com a maior pontuação são as sugestões, cada uma com os conceitos que mais pesaram.
-O sistema não diagnostica: ele lembra possibilidades, e quem decide é o médico.
+Validação cruzada nas 5 partes do experimento 5d. Os conceitos vêm do BioBERTpt que não viu a nota, as doenças escritas nela
+ficam escondidas, e o gabarito são as doenças anotadas e não negadas. Compara popularidade, coocorrência nas notas, consulta
+ao grafo, TransE, ComplEx, RotatE e Node2Vec, no grafo das anotações e no do texto.
 
-Avaliação. As notas são divididas nas mesmas 5 partes do experimento 5d. O modelo treina com as ligações de 4 partes,
-e as notas da 5ª fazem o papel de notas novas; depois as partes trocam de lugar. Assim cada nota é nova uma vez. Os
-conceitos das notas novas vêm do BioBERTpt que não viu aquela parte, como numa nota de verdade. As doenças escritas na
-nota ficam escondidas do sistema, e o gabarito são as doenças que os anotadores marcaram na nota sem negar (com a forma
-por extenso das siglas, quando eles a anotaram). As 20 notas do piloto e as 2 de exemplo do 5g treinam, mas não contam
-na medida. Uma doença que também aparece na entrada (por exemplo, marcada como sintoma) não é escondida: ela sai do
-gabarito daquela nota e não pode ser sugerida.
+Saídas: results/experimento7/ e results/experimento7_resultados.json
 
-Medidas, por nota: se alguma doença do gabarito aparece entre as 1, 3, 5 e 10 primeiras sugestões; a fração das
-doenças do gabarito achadas entre as 10; e se houve acerto fora das 10 doenças mais comuns, que são o que uma lista
-fixa já acertaria. Duas grafias da mesma doença contam como uma sugestão só.
-
-Quem compete:
-  popularidade            sempre as doenças mais frequentes nas notas de treino
-  coocorrência nas notas  as doenças que mais aparecem nas mesmas notas que os conceitos da nota nova
-  consulta ao grafo       as doenças ligadas direto a esses conceitos no grafo
-  TransE, ComplEx, RotatE treinados em cada grafo, com a configuração escolhida nos experimentos 1 e 6; a pontuação
-                          de uma doença é a média, entre os conceitos da nota, da melhor pontuação das ligações que
-                          fazem sentido (por exemplo, "conceito trata doença"), em desvios padrão por pergunta
-  Node2Vec                os mesmos parâmetros do src/embeddings.py (64 dimensões, 10 caminhadas de 10 passos por nó,
-                          sem direção), escrito aqui em PyTorch para treinar em cada parte sem subir o Neo4j; a
-                          pontuação é o cosseno médio entre os conceitos da nota e a doença
-Os resultados saem também só com sinais, sintomas e exames, sem medicamentos e procedimentos, que são pistas mais
-fortes. A configuração dos modelos foi escolhida antes, numa divisão que incluía estas notas; é um vazamento pequeno, e
-ela é a mesma em todas as partes.
-
-Saídas (não versionadas; têm nomes de conceitos):
-  results/experimento7/                 sugestões por nota, parte e modelo; modelo final; sugestões das notas novas
-  results/experimento7_resultados.json  a tabela final
-
-Uso, no ambiente conda do projeto (no WSL):
-    conda activate tcc_graphs
-    python experimentos/07_sugestao_de_diagnosticos.py avaliar --rapido   # testa o código numa parte, com 20 épocas
-    python experimentos/07_sugestao_de_diagnosticos.py avaliar            # continua de onde parou, se for interrompido
-    python experimentos/07_sugestao_de_diagnosticos.py comparar           # a tabela final, com o que já foi salvo
-    python experimentos/07_sugestao_de_diagnosticos.py treinar            # treina o modelo final com todas as notas
-    python experimentos/07_sugestao_de_diagnosticos.py sugerir nota.txt   # sugestões para uma nota nova (.txt ou .xml)
+Uso (ambiente conda):
+    python experimentos/07_sugestao_de_diagnosticos.py avaliar              # continua de onde parou
+    python experimentos/07_sugestao_de_diagnosticos.py avaliar --rapido     # testa o código
+    python experimentos/07_sugestao_de_diagnosticos.py comparar             # a tabela final
+    python experimentos/07_sugestao_de_diagnosticos.py treinar              # modelo final, com todas as notas
+    python experimentos/07_sugestao_de_diagnosticos.py sugerir nota.txt     # sugestões para uma nota (.txt ou .xml)
 """
 import argparse
 import collections
@@ -125,7 +92,7 @@ def ler_json(caminho):
         return json.load(f)
 
 
-# ---------------------------------------------------------------- as notas
+# As notas
 def trechos_negados(texto, spans):
     """Os trechos que a nota nega: os que vêm logo depois de uma palavra de negação, na mesma frase, ou logo antes
     de "ausente" e parecidas."""
@@ -213,7 +180,7 @@ def e_doenca(entidade):
     return "doenca" in categorias.grupos(categoria) or categoria == "doenca"
 
 
-# ---------------------------------------------------------------- as pontuações
+# As pontuações
 def indice_das_doencas(entidade_para_id):
     """Os textos das doenças do grafo e, em ordem, os ids das entidades de cada texto (e onde cada texto começa)."""
     por_texto = collections.defaultdict(list)
@@ -256,8 +223,7 @@ def vetores_kge(modelo, relacao_para_id, consultas, ids_de, ids_doencas, inicios
 
 
 def treinar_kge(triplas, g, rotulo, semente, max_epocas, tentativas=3):
-    """Treina com a configuração escolhida antes. Se a validação mostrar que o treino desandou (quase o acaso), como
-    aconteceu com o ComplEx no experimento 6, troca a semente."""
+    """Treina com a configuração já escolhida. Se a validação ficar perto do acaso, troca a semente."""
     config = ler_json(os.path.join(RAIZ, "results", GRAFOS[g]["resultados"]))["resumo"][rotulo]["configuracao"]
     fabrica = TriplesFactory.from_labeled_triples(triples=np.array(sorted(triplas), dtype=str))
     treino, validacao = fabrica.split([0.9, 0.1], random_state=retreino.SEMENTE_DIVISAO)
@@ -363,7 +329,7 @@ def vetores_de_coocorrencia(candidatos, ocorrencias, juntos, textos):
     return saida
 
 
-# ---------------------------------------------------------------- as sugestões
+# As sugestões
 def escolher(pontos, candidatos, na_nota):
     """As doenças com a maior pontuação, sem o que já está na entrada e sem duas grafias da mesma doença."""
     sugeridas = []
@@ -475,7 +441,7 @@ def avaliar(args):
         comparar()
 
 
-# ---------------------------------------------------------------- a tabela
+# A tabela
 def intervalo(valores, sorteios):
     """Intervalo de 95% da média, pelo bootstrap das notas."""
     baixo, alto = np.percentile(np.asarray(valores)[sorteios].mean(1), [2.5, 97.5])
@@ -521,7 +487,7 @@ def comparar():
     print(f"\nResultados em {os.path.relpath(SAIDA_JSON, RAIZ)}")
 
 
-# ---------------------------------------------------------------- o uso numa nota nova
+# O uso numa nota nova
 def caminho_final(g, rotulo, nome):
     return os.path.join(PASTA, "modelo_final", f"{g}_{rotulo}_{nome}")
 

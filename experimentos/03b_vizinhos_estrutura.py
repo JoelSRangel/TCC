@@ -1,30 +1,12 @@
 """
-Experimento 3b: o que a entidade e seu vizinho mais próximo têm em comum no grafo?
+Experimento 3b: o que cada entidade tem em comum, no grafo, com a de vetor mais próximo.
 
-No experimento 3, a similaridade de cosseno de cada entidade com a mais
-parecida ficou muito acima da de vetores aleatórios. Similaridade alta não
-quer dizer significado parecido: os modelos só veem as ligações do grafo,
-e duas entidades com exatamente as mesmas ligações (por exemplo, dois
-conceitos diferentes que só aparecem negados pelo mesmo "SEM") tendem a
-receber quase o mesmo vetor, tenham ou não algo em comum clinicamente.
+Classifica cada par pelo grafo de treino: equivalentes (as mesmas ligações), ligadas entre si, ligação em comum (um
+vizinho em comum) ou outras.
 
-Para cada modelo e semente do experimento 1 (grade ampliada), este script
-classifica cada par (entidade, vizinho mais próximo) pelo grafo de treino:
-  equivalentes      as duas têm exatamente as mesmas ligações (mesmas
-                    entidades, mesmas relações, mesma direção)
-  ligadas entre si  uma tripla de treino liga uma à outra
-  ligação em comum  não são equivalentes, mas estão ligadas a pelo menos
-                    uma mesma entidade
-  outras            nenhum dos casos acima
-e mostra a fração de entidades e a mediana da similaridade em cada grupo.
-A preparação dos vetores é a mesma do experimento 3.
+Saída: results/experimento3b_vizinhos_estrutura.json
 
-Saída (não versionada):
-  results/experimento3b_vizinhos_estrutura.json
-
-Uso, no ambiente conda do projeto (no WSL):
-    conda activate tcc_graphs
-    python experimentos/03b_vizinhos_estrutura.py
+Uso (ambiente conda): python experimentos/03b_vizinhos_estrutura.py
 """
 import collections
 import glob

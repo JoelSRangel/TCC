@@ -1,53 +1,17 @@
 """
-Experimento 9: outros usos dos vetores, com os modelos do experimento 8.
+Experimento 9: três usos dos vetores, com os modelos do experimento 8.
 
-O experimento 8 guardou os modelos de TransE, ComplEx, RotatE e Node2Vec treinados em 4 das 5 partes das notas, para os
-dois grafos: o das anotações e o que a LLM montou. São 5 rodadas por grafo. Aqui esses modelos são usados, sem treinar
-nada de novo, em três usos que o projeto ainda não tinha testado. Em cada um, as técnicas são comparadas com regras
-simples, que não usam vetores.
+    categoria    prever o grupo do conceito pelo vetor (regressão logística ou voto dos 10 mais parecidos)
+    duplicatas   achar a outra entidade que tem o mesmo texto e uma categoria diferente
+    erros        apontar as ligações do grafo do texto que não batem com as anotações, entre as 10% que o treino separou
+                 para a validação
+Cada uso é comparado com regras sem vetores, e os números são a média das 5 rodadas.
 
-  categoria   Prever o grupo do conceito (doença, medicamento, exame...) pelo vetor.
-              Os conceitos são divididos em 5 partes: um classificador aprende com 4 e prevê o grupo dos conceitos da
-              5ª. No grafo das anotações, o grupo vem da categoria que os especialistas deram (os 10 grupos do
-              experimento 5b), e só entram os conceitos com um grupo só. No grafo da LLM, o grupo é o que o BioBERTpt
-              marcou. São dois classificadores, porque cada técnica vai melhor com um: a regressão logística e o voto
-              dos 10 conceitos mais parecidos (cosseno). Sem vetores, os mesmos classificadores recebem a lista dos
-              vizinhos do conceito (com o tipo e a direção de cada ligação) ou a contagem dos grupos desses vizinhos;
-              nessa contagem, o grupo dos conceitos que estão sendo previstos fica escondido. O piso é responder
-              sempre o grupo mais comum.
+Saída: results/experimento9_resultados.json
 
-  duplicatas  Achar o mesmo conceito guardado em duas entidades.
-              No grafo, uma entidade é o texto mais a categoria. Por isso o mesmo texto aparece em mais de uma entidade
-              quando recebeu categorias diferentes: são as "gêmeas", duplicatas de que temos o gabarito. Para cada
-              entidade com gêmea, todas as outras são ordenadas pela semelhança dos vetores (cosseno), e a medida é se
-              uma gêmea aparece em 1º lugar ou entre as 10 primeiras. A regra sem vetores ordena pelo número de vizinhos
-              em comum, com os empates sorteados. O texto, é claro, acharia todas essas gêmeas; o teste serve para saber
-              se o vetor reconhece o mesmo conceito, que é o que seria preciso para achar grafias diferentes.
-
-  erros       Apontar as ligações suspeitas de um grafo já montado (só o grafo da LLM, que é o que tem erros).
-              O modelo dá nota a cada ligação: a posição do destino entre os conceitos, para aquela origem e aquele
-              tipo, e a da origem, para aquele destino, sem contar as outras ligações já conhecidas; vale a média das
-              duas. As ligações de nota mais baixa seriam as primeiras a revisar. Um modelo decora as ligações com que
-              treinou e dá nota máxima a quase todas, então a medida usa as 10% que o treino de cada rodada separou
-              para saber quando parar: o modelo não aprendeu com elas. O Node2Vec fica de fora, porque treinou com
-              todas. Gabarito: a ligação bate com as anotações da nota de onde saiu, como no experimento 8 (as notas
-              do piloto e as de exemplo não contam). Regras sem vetores: popularidade, vizinhos em comum e apoio, que
-              é o número de notas em que a LLM propôs a mesma ligação.
-              Medidas: AUC (a chance de uma ligação que bate ter nota maior que uma que não bate; 0,5 é o acaso), com
-              intervalo de 95% sorteando notas inteiras, e quantas batem entre as 25% de menor e de maior nota. Sai
-              também o AUC nas ligações do treino, para mostrar que ali a nota não serve.
-
-Cada número é a média das 5 rodadas. As rodadas compartilham a maior parte das notas, então o desvio entre elas é menor
-do que seria com dados novos.
-
-Saída (não versionada; só números):
-  results/experimento9_resultados.json
-
-Uso, no ambiente conda do projeto (no WSL), depois do experimento 8 (avaliar e avaliar --base llm):
-    conda activate tcc_graphs
-    python experimentos/09_outros_usos_dos_vetores.py tudo
-    python experimentos/09_outros_usos_dos_vetores.py categoria             # ou duplicatas, ou erros
-    python experimentos/09_outros_usos_dos_vetores.py tudo --rodadas 1      # testa o código numa rodada só
+Uso (ambiente conda, depois do experimento 8 com as duas bases):
+    python experimentos/09_outros_usos_dos_vetores.py tudo                # ou categoria, duplicatas, erros
+    python experimentos/09_outros_usos_dos_vetores.py tudo --rodadas 1    # testa o código
 """
 import argparse
 import collections
@@ -98,7 +62,7 @@ sugestao, retreino, texto_da = atualizacao.sugestao, atualizacao.retreino, atual
 BASES, TECNICAS, REAMOSTRAS = atualizacao.BASES, atualizacao.TECNICAS, atualizacao.REAMOSTRAS
 
 
-# ---------------------------------------------------------------- os grafos e os modelos de cada rodada
+# Os grafos e os modelos de cada rodada
 def grafo_da_rodada(k, notas, por_nota):
     """As ligações do grafo da rodada k (as das notas das outras 4 partes), as entidades em ordem e os vizinhos."""
     triplas = set().union(*(t for a, t in por_nota.items() if notas[a]["parte"] != k))
@@ -144,7 +108,7 @@ def resumir_rodadas(rodadas):
     return saida
 
 
-# ---------------------------------------------------------------- categoria
+# Categoria
 def grupo_da(entidade, base):
     """O grupo do conceito, ou None quando não há um só (várias categorias, ou nenhuma)."""
     categoria = entidade.split("|", 1)[1]
@@ -224,7 +188,7 @@ def categoria_na_rodada(base, k, triplas, entidades, indice, vizinhos):
     return saida, {"conceitos": len(y), "grupos": len(nomes)}
 
 
-# ---------------------------------------------------------------- duplicatas
+# Duplicatas
 def duplicatas_na_rodada(base, k, entidades, vizinhos):
     por_texto = collections.defaultdict(list)
     for i, e in enumerate(entidades):
@@ -266,7 +230,7 @@ def duplicatas_na_rodada(base, k, entidades, vizinhos):
     return saida, {"consultas": len(consultas), "consultas com 2 vizinhos ou mais": int(com_2.sum()), "entidades": n}
 
 
-# ---------------------------------------------------------------- erros
+# Erros
 def notas_filtradas(modelo, mapas, triplas, grafo):
     """A nota de cada ligação: a posição do destino (para a origem e o tipo) e a da origem (para o tipo e o destino)
     entre os conceitos que não são outras ligações conhecidas do grafo; vale a média das duas, e 1 é o primeiro lugar."""
@@ -407,7 +371,7 @@ def parte_erros(rodadas):
     return saida
 
 
-# ---------------------------------------------------------------- as partes que usam os dois grafos
+# As partes que usam os dois grafos
 def nos_dois_grafos(parte, rodadas):
     notas = sugestao.ler_notas()
     saida = {}

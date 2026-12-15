@@ -1,33 +1,12 @@
 """
-Experimento 5e (teste pequeno): um modelo treinado com as anotações decide quais conceitos se ligam.
+Experimento 5e: um modelo treinado com as anotações decide quais conceitos se ligam.
 
-No experimento 5d, o modelo de linguagem (qwen2.5:7b) ligou sozinho os conceitos de cada nota: achou 43% das
-relações anotadas, mas 83% das relações que criou não estão nas anotações. Aqui as anotações viram o "norte"
-das ligações: um modelo pequeno, o BioBERTpt (como no 5c), aprende com as relações que os anotadores marcaram
-e decide, para cada par de conceitos próximos na nota, se eles se ligam ("associated_with") ou se um nega o
-outro ("negation_of"), os dois tipos do SemClinBr. O tipo da ligação no grafo vem das categorias dos dois
-conceitos (TIPOS_PELAS_CATEGORIAS). As ligações com valores, doses e tempos ficam de fora do grafo, como
-decidido depois do 5d; as medidas saem com todas as ligações e só com as ligações entre conceitos.
+O BioBERTpt classifica cada par de conceitos a até 60 caracteres: sem ligação, associação ou negação. Treina em 200 notas,
+escolhe a época e o limiar em 30 e é medido em 50, ao lado do qwen2.5:7b e da regra de ligar conceitos vizinhos no texto.
 
-As relações anotadas são curtas: 74% ligam dois conceitos vizinhos no texto (sem outro conceito anotado entre
-eles) e 97% ficam a até 60 caracteres. Por isso só os pares a até DISTANCIA_MAXIMA caracteres são candidatos.
+Saída: results/experimento5e_teste.json
 
-É um teste pequeno, para ver se o caminho vale a pena antes de treinar com todas as notas: o modelo treina em
-200 notas das partes 2 a 5 do 5d, escolhe a época e o limiar em outras 30 e é medido em 50 notas da parte 1,
-com as mesmas listas de conceitos que o qwen recebeu no 5d (marcadas pelo modelo de conceitos que não viu a
-parte 1). As notas do piloto ficam de fora. Nas 50 notas, compara as formas de ligar:
-  qwen              as relações do experimento 5d
-  vizinhos          cada conceito ligado ao seguinte no texto, sem passar de uma frase (uma referência simples)
-  modelo treinado   os pares que o modelo treinado aceita
-  qwen conferido    as relações do qwen que o modelo treinado também aceita
-e mede também o modelo treinado com os conceitos dos anotadores, para ver quanto a lista de conceitos pesa.
-
-Saída (não versionada):
-  results/experimento5e_teste.json
-
-Uso (no WSL, no ambiente conda do projeto):
-    conda activate tcc_graphs
-    python experimentos/05e_modelo_de_ligacoes.py
+Uso (ambiente conda): python experimentos/05e_modelo_de_ligacoes.py
 """
 import argparse
 import copy
@@ -82,9 +61,8 @@ INDICE = {c: i for i, c in enumerate(ner.CATEGORIAS)}
 
 
 def anotacoes_e_relacoes(arquivo, texto):
-    """Os conceitos anotados, {(início, fim): categoria} no texto cru (com a correção de posição de
-    anotacoes_no_texto no 5c), e as relações anotadas, {(conceito, conceito): classe} com o par na ordem do
-    texto."""
+    """Os conceitos anotados, {(início, fim): categoria}, e as relações anotadas, {(conceito, conceito): classe}, com o
+    par na ordem do texto."""
     raiz = ET.parse(arquivo).getroot()
     por_id, conceitos = {}, {}
     for a in raiz.iter("annotation"):

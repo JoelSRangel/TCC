@@ -1,33 +1,12 @@
 """
-Experimento 1b: por que o ComplEx não aprende neste grafo?
+Experimento 1b: o ComplEx sem a regularização padrão do PyKEEN.
 
-No experimento 1, o ComplEx ficou no nível do acaso nas quatro
-configurações testadas (perda por margem ou softplus; 1 ou 16 negativos),
-mesmo com até 300 épocas e parada antecipada. Em todas elas ele usou a
-regularização padrão do PyKEEN: L2 com peso 0,01 nas entidades e relações
-(ver analises/07_configuracao_pykeen.py).
+Repete o protocolo do experimento 1 com sete configurações sem regularização, inclusive o treino que compara cada par
+(origem, relação) com todas as entidades (LCWA, com perda BCE).
 
-Este experimento testa o ComplEx sem essa regularização, e também com o
-treino em que ele costuma ir bem na literatura: cada par (origem, relação)
-é comparado com todas as entidades de uma vez (laço LCWA do PyKEEN), com
-perda logística (BCE). Configurações testadas, todas sem regularização:
-   1-4. laço sLCWA, perda softplus ou margem, 1 ou 16 negativos, taxa 0,001
-   5.   laço sLCWA, softplus, 16 negativos, taxa de aprendizado 0,01
-   6-7. laço LCWA, perda BCE, taxa de aprendizado 0,001 ou 0,01
+Saídas: results/experimento1b_complex.json e results/experimento1b_vetores/
 
-A divisão das triplas, a dimensão, o lote, o limite de épocas e a parada
-antecipada são os mesmos do experimento 1, então os resultados são
-comparáveis. A configuração com o maior MRR na validação (semente 0) é
-treinada com as sementes 0 a 4 e avaliada no teste, no total e por tipo
-de relação.
-
-Saídas (não versionadas):
-  results/experimento1b_complex.json
-  results/experimento1b_vetores/ComplEx_semente*.npz
-
-Uso, no ambiente conda do projeto (no WSL):
-    conda activate tcc_graphs
-    python experimentos/01b_complex.py
+Uso (ambiente conda): python experimentos/01b_complex.py
 """
 import argparse
 import glob

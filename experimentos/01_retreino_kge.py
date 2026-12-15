@@ -1,50 +1,19 @@
 """
-Experimento 1: retreino de TransE, ComplEx e RotatE com um regime adequado.
+Experimento 1: treino de TransE, ComplEx e RotatE no grafo das anotações, com busca de configuração.
 
-O benchmark anterior treinou os três modelos por 10 épocas, com perda por
-margem, 1 exemplo negativo por positivo e sem ajuste de hiperparâmetros
-(ver analises/07_configuracao_pykeen.py). Só o RotatE ficou bem acima do
-acaso. Este experimento testa a hipótese de que o regime de treino explica
-o resultado.
+Divide as triplas em treino, validação e teste (80/10/10, semente 42), escolhe a configuração de cada modelo pelo MRR da
+validação (semente 0) e avalia a escolhida no teste com as sementes 0 a 4. As triplas vêm direto dos XMLs.
 
-Etapas:
-  1. Divisão das triplas em treino, validação e teste (80/10/10, semente 42).
-  2. Seleção: para cada modelo, testa todas as configurações da grade, com
-     a semente 0, até 300 épocas e parada antecipada pela validação: o MRR
-     da validação é medido a cada 10 épocas, e o treino para depois de 3
-     medições seguidas sem melhora de pelo menos 1%. Fica a configuração
-     com o maior MRR na validação.
-  3. Avaliação final: a configuração escolhida de cada modelo é treinada
-     com as sementes 0 a 4 e avaliada no teste, filtrado pelas triplas de
-     treino e de validação, no total e separado por tipo de relação. Por
-     relação, também separa a previsão da origem e a do destino.
+Grades: basica (perda por margem ou softplus; 1 ou 16 negativos; taxa 0,001) e ampliada (mais a perda NSSA, 64 negativos,
+a taxa 0,01 e o TransE com 128 dimensões).
 
-Duas grades de configurações:
-  basica   perda por margem ou softplus; 1 ou 16 negativos; taxa de
-           aprendizado 0,001. Modelos: TransE, ComplEx e RotatE.
-  ampliada perda por margem, softplus ou adversarial (NSSA, a do artigo do
-           RotatE); 1, 16 ou 64 negativos; taxa 0,001 ou 0,01. Modelos:
-           os três, mais o TransE com 128 dimensões, que tem o mesmo
-           número de valores por entidade do ComplEx e do RotatE.
+Saídas, com o prefixo experimento1 ou experimento1_ampliado:
+    results/<prefixo>_resultados.json
+    results/<prefixo>_vetores/*.npz
 
-O treino sempre termina com os pesos da melhor época na validação: o
-PyKEEN os recarrega quando a parada antecipada interrompe o treino, e este
-script os recarrega quando o treino chega ao máximo de épocas sem parar.
-
-As triplas vêm dos XMLs, com a mesma chave do grafo do Neo4j (texto
-normalizado + categoria), então não é preciso o Neo4j rodando.
-
-Saídas (não versionadas), conforme a grade:
-  results/experimento1_resultados.json            (basica)
-  results/experimento1_ampliado_resultados.json   (ampliada)
-  results/<mesmo prefixo>_vetores/*.npz           vetores das entidades de
-                                                  cada modelo e semente
-
-Uso, no ambiente conda do projeto (no WSL):
-    conda activate tcc_graphs
-    python experimentos/01_retreino_kge.py --rapido            # testa o código e estima o tempo
-    python experimentos/01_retreino_kge.py                     # grade básica
-    python experimentos/01_retreino_kge.py --grade ampliada    # grade ampliada
+Uso (ambiente conda):
+    python experimentos/01_retreino_kge.py --grade ampliada
+    python experimentos/01_retreino_kge.py --rapido    # testa o código e estima o tempo
 """
 import argparse
 import glob
@@ -93,8 +62,6 @@ LOTE, MAX_EPOCAS = 256, 300
 PARADA = dict(frequency=10, patience=3, relative_delta=0.01, metric="inverse_harmonic_mean_rank")
 METRICAS = {"MRR": "inverse_harmonic_mean_rank", "Hits@1": "hits_at_1", "Hits@3": "hits_at_3",
             "Hits@10": "hits_at_10", "AMRI": "adjusted_arithmetic_mean_rank_index"}
-# Além da média dos dois lados ("both"), guarda MRR e Hits@10 ao prever a
-# origem ("head") e ao prever o destino ("tail").
 LADOS = {"head": "origem", "tail": "destino"}
 METRICAS_LADO = ("MRR", "Hits@10")
 CHAVES_RESUMO = list(METRICAS) + [f"{m}_{nome}" for nome in LADOS.values() for m in METRICAS_LADO]
@@ -265,9 +232,7 @@ def modo_rapido(treino, validacao, teste, nome_grade="basica"):
 
 
 def modo_completo(nome_grade, treino, validacao, teste, prefixo=None, extras=None, retomar=False):
-    """Seleção e avaliação final da grade. Com prefixo e extras, outro experimento (o 6) usa o mesmo
-    protocolo em outro grafo, com as saídas em outros arquivos e informações a mais no JSON. Com
-    retomar, as execuções já gravadas no JSON (de uma rodada interrompida) não são treinadas de novo."""
+    """Seleção e avaliação final da grade. Com prefixo e extras, o experimento 6 usa o mesmo protocolo em outro grafo."""
     grade = GRADES[nome_grade]
     prefixo = prefixo or grade["prefixo"]
     saida_json = os.path.join(RAIZ, "results", f"{prefixo}_resultados.json")

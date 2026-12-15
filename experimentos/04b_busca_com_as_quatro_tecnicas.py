@@ -1,35 +1,13 @@
 """
-Experimento 4b: a busca do experimento 4, com as quatro técnicas.
+Experimento 4b: a busca do experimento 4 com TransE, ComplEx, RotatE e Node2Vec.
 
-O experimento 4 mediu, só com o RotatE, se os vetores ajudam a recuperar ligações que o grafo não tem. Aqui a mesma
-busca (a parte 1 daquele experimento, sem modelo de linguagem) é repetida com TransE, ComplEx, RotatE e Node2Vec, para
-saber qual técnica serve melhor a esse uso.
+Repete a parte 1 com cinco sementes por técnica e calcula o intervalo de 95% da diferença para a melhor fonte sem vetores.
 
-As perguntas e as respostas escondidas são as do experimento 4: o grafo consultado é o de treino (80% das ligações),
-e cada pergunta é um conceito com pelo menos uma ligação de associação escondida no teste. O script confere que as
-fontes sem vetores dão os mesmos números do experimento 4.
+Saída: results/experimento4b_busca.json
 
-Fontes de sugestões (5 conceitos por pergunta, fora o próprio termo e o que já está ligado a ele):
-  popularidade  os conceitos com mais ligações de associação no grafo                          (sem vetores)
-  dois saltos   os conceitos com mais vizinhos em comum com o termo                            (sem vetores)
-  parecidos     os de vetor mais parecido (cosseno), sem o corte de 0,5 do protótipo           (as quatro técnicas)
-  prováveis     as ligações que o modelo pontua como mais prováveis, nos dois sentidos         (TransE, ComplEx, RotatE)
-O Node2Vec não tem "prováveis", porque não distingue os tipos de ligação.
-
-Cada técnica é treinada 5 vezes (sementes 0 a 4): TransE, ComplEx e RotatE com a configuração escolhida no
-experimento 1, e o Node2Vec com os parâmetros de src/embeddings.py (a implementação do experimento 7).
-
-Medida: em quantas perguntas pelo menos uma resposta escondida aparece entre as 5 sugestões. Sai a média e o desvio das
-5 sementes e, para cada fonte com vetores, a diferença para a melhor fonte sem vetores, com intervalo de 95% sorteando
-perguntas (cada pergunta entra com a média das sementes).
-
-Saída (não versionada):
-  results/experimento4b_busca.json
-
-Uso, no ambiente conda do projeto (no WSL):
-    conda activate tcc_graphs
-    python experimentos/04b_busca_com_as_quatro_tecnicas.py --rapido   # testa o código: 1 semente, 20 épocas
-    python experimentos/04b_busca_com_as_quatro_tecnicas.py            # continua de onde parou, se for interrompido
+Uso (ambiente conda):
+    python experimentos/04b_busca_com_as_quatro_tecnicas.py             # continua de onde parou
+    python experimentos/04b_busca_com_as_quatro_tecnicas.py --rapido    # uma semente, 20 épocas
 """
 import argparse
 import collections

@@ -1,70 +1,18 @@
 """
 Experimento 4: o grafo e os vetores ajudam o modelo de linguagem a responder?
 
-Segunda parte do objetivo do TCC: aplicar a técnica de melhor desempenho
-(o RotatE) num protótipo de RAG e avaliar se a representação vetorial
-contribui para a recuperação de contexto.
+Cada pergunta é "quais conceitos aparecem associados a X?". O grafo consultado é o de treino do experimento 1, e as ligações
+de associação do teste são as respostas escondidas.
+  Parte 1  em quantas perguntas cada fonte (popularidade, dois saltos, conceitos parecidos e ligações prováveis do RotatE)
+           traz uma resposta escondida entre 5 sugestões.
+  Parte 2  as respostas do llama3.2 com quatro contextos: nenhum, grafo, grafo + parecidos e grafo + prováveis.
 
-Cenário. Um pesquisador pergunta ao sistema: "No corpus SemClinBr, quais
-conceitos aparecem associados a X?". Para saber se o sistema traz
-informação nova, e não só a que já está no grafo, parte das ligações fica
-escondida: o grafo consultado é só o de treino (a mesma divisão dos
-experimentos anteriores), e as ligações de associação do teste que ele não
-contém são as respostas escondidas. Uma ligação escondida só conta se
-trouxer um texto novo: muitos conceitos aparecem com o mesmo texto e
-categorias diferentes, e o mesmo texto já ligado ao termo não é informação
-nova. Há uma pergunta para cada entidade com pelo menos uma ligação
-escondida.
+Saída: results/experimento4_rag.json
 
-Fontes de sugestões para cada pergunta (5 conceitos cada, fora o próprio
-termo, o que já está ligado a ele no grafo e os conceitos com o mesmo
-texto de um desses):
-  popularidade  os conceitos com mais ligações de associação no grafo
-  dois saltos   os conceitos com mais vizinhos em comum com o termo
-  parecidos     os de vetor mais parecido (cosseno), como no protótipo:
-                só entram os de similaridade 0,5 ou mais (na parte 1,
-                aparece também a versão sem esse corte)
-  prováveis     as ligações que o RotatE pontua como mais prováveis
-As duas primeiras não usam vetores e servem de comparação.
-
-Parte 1, recuperação (todas as perguntas, sem modelo de linguagem): em
-quantas perguntas pelo menos uma resposta escondida aparece entre as 5
-sugestões de cada fonte.
-
-Parte 2, resposta (amostra de perguntas, com o modelo de linguagem do
-protótipo, llama3.2 via Ollama, temperatura 0): cada pergunta é feita com
-quatro contextos (nenhum; grafo; grafo + parecidos; grafo + prováveis). O
-contexto "grafo" traz até 10 ligações diretas do termo, como a consulta
-Cypher do protótipo. A resposta deve listar até 5 conceitos, e cada um é
-conferido com o corpus inteiro:
-  acerto      pelo menos um conceito listado está ligado ao termo no corpus
-  precisão    fração dos conceitos listados (somando todas as respostas)
-              que estão ligados ao termo
-  escondido   pelo menos um conceito listado é uma resposta escondida; ao
-              lado, em quantas perguntas o contexto trazia uma delas
-  fora do contexto  fração dos conceitos listados que não estavam no
-              contexto dado ao modelo, isto é, que ele inventou
-
-O RotatE é retreinado com a configuração escolhida no experimento 1 e a
-semente 0 (os vetores são conferidos com os salvos naquele experimento).
-As ligações vêm dos XMLs, como nos outros experimentos, então não é
-preciso o Neo4j rodando: as ligações diretas são as mesmas que a consulta
-Cypher do protótipo devolveria. Simplificações: o termo da pergunta já é
-dado (o protótipo o reconhece por correspondência de texto), e um conceito
-listado conta como certo quando o texto dele, sem a categoria entre
-parênteses, é igual ao de uma entidade ligada ao termo, sem diferenciar
-maiúsculas, acentos e pontuação. Quando o modelo copia a linha do contexto
-("A --[relação]--> B"), vale o conceito do outro lado da ligação.
-
-Saída (não versionada):
-  results/experimento4_rag.json
-
-Uso, no ambiente conda do projeto (no WSL), com o Ollama rodando e o
-modelo baixado (ollama pull llama3.2):
-    conda activate tcc_graphs
-    python experimentos/04_avaliacao_rag.py --perguntas 2   # teste rápido
-    python experimentos/04_avaliacao_rag.py                 # 100 perguntas
-    python experimentos/04_avaliacao_rag.py --reavaliar     # só confere de novo as respostas salvas
+Uso (ambiente conda, com o Ollama rodando e o llama3.2 baixado):
+    python experimentos/04_avaliacao_rag.py
+    python experimentos/04_avaliacao_rag.py --perguntas 2    # teste rápido
+    python experimentos/04_avaliacao_rag.py --reavaliar      # confere de novo as respostas já salvas
 """
 import argparse
 import collections
@@ -91,7 +39,7 @@ RESULTADOS_EXPERIMENTO1 = os.path.join(RAIZ, "results", "experimento1_ampliado_r
 VETORES_EXPERIMENTO1 = os.path.join(RAIZ, "results", "experimento1_ampliado_vetores", "RotatE_semente0.npz")
 RELACAO = "associated_with"
 SUGESTOES, LIGACOES_NO_CONTEXTO, CONCEITOS_NA_RESPOSTA = 5, 10, 5
-SIMILARIDADE_MINIMA = 0.5  # corte do protótipo (rag_retriever.py) para um vetor parecido entrar no contexto
+SIMILARIDADE_MINIMA = 0.5  # o corte do protótipo (src/rag_retriever.py)
 SEMENTE = 0
 FONTES = ("popularidade", "dois saltos", "parecidos", "parecidos sem corte", "prováveis")
 CONTEXTOS = ("nenhum", "grafo", "grafo + parecidos", "grafo + prováveis")
@@ -103,7 +51,7 @@ Pergunta: {pergunta}
 
 Resposta:"""
 
-# Mesmas instruções do protótipo (rag_llm.py), com a terceira fonte e o formato da resposta.
+# As instruções do protótipo (src/rag_llm.py), com a terceira fonte e o formato da resposta
 PROMPT_COM_CONTEXTO = """Você é um assistente de apoio à pesquisa clínica. Responda à pergunta usando \
 SOMENTE as informações do contexto abaixo, extraído de um Grafo de Conhecimento Clínico construído a \
 partir do corpus SemClinBr. Se o contexto não for suficiente, responda NENHUM.
@@ -186,9 +134,8 @@ def perguntar(prompt, modelo, host):
 
 
 def conceitos(resposta, termo):
-    """Conceitos listados na resposta: um por linha ou separados por vírgula, sem marcadores de
-    lista, categoria entre parênteses e observações entre colchetes. Quando o modelo copia a linha
-    do contexto ("A --[relação]--> B"), fica o lado que não é o termo da pergunta."""
+    """Os conceitos listados na resposta, sem marcadores de lista nem categorias. Quando o modelo copia a linha do
+    contexto ("A --[relação]--> B"), fica o lado que não é o termo da pergunta."""
     termo = normalizar(termo)
     itens = []
     for linha in resposta.splitlines():

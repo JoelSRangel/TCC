@@ -1,46 +1,12 @@
 """
-Experimento 5b (piloto): a versão com categorias.
+Experimento 5b (piloto): extração em duas etapas, com a categoria de cada conceito.
 
-No experimento 5, o modelo de linguagem extraiu relações do texto das notas de
-duas formas: "livre" (acha os conceitos e as relações sozinho) e "guiada"
-(recebe os conceitos marcados pelos anotadores). Esta é a versão com
-categorias, que também roda sem as anotações, em duas etapas:
-  1. o modelo lista os conceitos da nota, cada um com uma categoria;
-  2. o modelo liga os conceitos dessa lista, com o mesmo pedido da forma guiada.
-Para comparar, a forma guiada roda de novo com as categorias agrupadas
-("guiada com grupos"): a única diferença entre ela e a versão com categorias é
-quem fez a lista, os anotadores ou o modelo. As formas livre e guiada também
-rodam de novo, na mesma máquina, para a comparação ser justa.
+O modelo lista os conceitos da nota, cada um com um dos 10 grupos de TIPOS_DO_GRUPO, e depois liga os conceitos da lista.
+Mede também quantas relações respeitam as REGRAS de categoria, que depois montam o grafo filtrado.
 
-Categorias: o SemClinBr marca cada conceito com tipos semânticos da UMLS (89
-tipos, às vezes mais de um por conceito, como "Abbreviation|Finding"). Eles
-foram agrupados em 8 grupos clínicos, mais "negacao" e "outro", com base nos
-grupos semânticos da UMLS; a diferença é que doença fica separada de sinal ou
-sintoma, e exame fica separado de procedimento. "Abbreviation" só diz que o
-conceito é uma abreviatura e não entra em grupo nenhum. As anotações agrupadas
-servem de gabarito.
+Saída: results/experimento5b_categorias.json
 
-Medidas, além das do experimento 5:
-  lista de conceitos   etapa 1: fração dos conceitos listados que aparecem no
-                       texto, e fração dos conceitos anotados que aparecem na
-                       lista
-  categoria certa      etapa 1: dos conceitos listados que casam com um
-                       conceito anotado, a fração que recebeu o grupo do
-                       gabarito (os marcados só como abreviatura ficam de fora)
-  regras de categoria  cada tipo de relação só faz sentido entre certos grupos
-                       (a dose sai de um medicamento e vai para um valor, o
-                       local vai para uma parte do corpo...). Conta as relações
-                       que respeitam as regras, as que só estão com a direção
-                       trocada, as que as violam e as que têm uma ponta sem
-                       categoria, separando as que batem com as anotações das
-                       novas: um bom filtro descarta muitas novas e quase
-                       nenhuma das que batem
-
-Saída (não versionada):
-  results/experimento5b_categorias.json
-
-Uso, com o Ollama rodando e o qwen2.5:7b baixado (o Ollama do Windows usa a
-placa de vídeo); como o experimento 5, só usa a biblioteca padrão do Python:
+Uso (com o Ollama rodando e o qwen2.5:7b baixado; só a biblioteca padrão):
     python experimentos/05b_piloto_com_categorias.py
 """
 import argparse
@@ -71,8 +37,7 @@ def carregar(nome, arquivo):
 # Notas, pedidos, comparação de textos e medidas: os mesmos do experimento 5
 piloto = carregar("piloto", "05_piloto_grafo_do_texto.py")
 
-# Descrições ajustadas depois de um teste com 2 das 20 notas, em que o modelo chamava de "exame" os achados
-# do exame físico (que a UMLS põe em "Finding") e de "outro" o estado do paciente
+# As descrições separam exame de achado do exame físico, que o modelo confundia
 GRUPOS = {
     "doenca": "doença, diagnóstico ou lesão (ex.: HAS, pneumonia, fratura)",
     "sinal_sintoma": "sinal, sintoma ou achado, inclusive os achados do exame físico e o estado do paciente"
@@ -88,7 +53,7 @@ GRUPOS = {
     "outro": "qualquer outro conceito, como pessoas, profissionais, setores e ideias (ex.: paciente, enfermeiro, UTI)",
 }
 
-# Os 88 tipos semânticos da UMLS usados no SemClinBr (fora "Abbreviation"), por grupo
+# Os 88 tipos semânticos do SemClinBr (fora Abbreviation), reunidos a partir dos grupos semânticos da UMLS
 TIPOS_DO_GRUPO = {
     "doenca": ("Disease or Syndrome", "Neoplastic Process", "Injury or Poisoning", "Mental or Behavioral Dysfunction",
                "Pathologic Function", "Anatomical Abnormality", "Congenital Abnormality", "Acquired Abnormality",

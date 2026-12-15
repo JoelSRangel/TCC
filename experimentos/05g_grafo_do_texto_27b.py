@@ -1,48 +1,16 @@
 """
 Experimento 5g: o grafo do texto das 998 notas, ligado pelo qwen3.5:27b.
 
-A bancada (5f) mostrou que o modelo de linguagem era o maior problema da etapa 2. Com o mesmo pedido, o
-qwen3.5:27b acha 61% das ligações anotadas entre conceitos, contra 35% do qwen2.5:7b usado no 5d; erra menos e
-acha 75% das negações. Aqui as 998 notas são ligadas de novo com ele, com o pedido da forma 4 da bancada (os 5
-tipos e duas notas de exemplo, sem os conceitos de valor e de tempo na lista) e as mesmas listas de conceitos do
-5d (cada parte marcada pelo modelo de conceitos que não a viu).
+Usa os conceitos marcados no experimento 5d e o pedido da forma 4 do 5f. As notas são processadas parte por parte, e cada
+parte pronta gera um grafo completo e um filtrado. As medidas não contam as 20 notas do piloto nem as 2 de exemplo.
 
-Ele é lento (uns 4,5 minutos por nota, quase 15 horas por parte), então as notas vão parte por parte, nas mesmas
-5 partes do 5d, e o grafo pode ser montado com as partes que já estão prontas. As 50 notas de teste da bancada,
-da parte 1, já foram ligadas pela forma 4, com o mesmo modelo, pedido e lista: os registros delas são trazidos
-da bancada em vez de ligar de novo.
+Saídas: results/experimento5g/ (relacoes.jsonl, parte<k>/ e prontas/) e results/experimento5g_resultados.json
 
-O script tem duas partes:
-  ligar   (Windows, com o Ollama) liga as notas das partes pedidas; se for interrompida, continua de onde parou
-  montar  junta as notas ligadas no grafo e mede o resultado
-
-O grafo é montado como no 5d (entidades "texto normalizado|categoria", um grafo completo e um filtrado pelas
-regras de categoria do 5b), mas sem as ligações que tocam valores ou tempos. Montar faz um grafo para cada parte
-pronta e um para todas as partes prontas juntas. As medidas contra as anotações são só entre conceitos (como na
-bancada) e não contam as 20 notas do piloto, que serviram para ajustar os pedidos, nem as 2 notas de exemplo, cuja
-resposta vai no próprio pedido; os grafos têm todas as notas. Para comparar, montar mede também o qwen2.5:7b do
-5d nas mesmas notas.
-
-Saídas (não versionadas):
-  results/experimento5g/relacoes.jsonl     relações de cada nota, uma linha por nota (com a parte, o arquivo .xml,
-                                           as respostas cruas do modelo e quando a nota foi ligada)
-  results/experimento5g/parte<k>_notas.csv as notas (arquivos .xml) da parte k e a situação de cada uma: ligada,
-                                           trazida da bancada, com erro ou pendente; atualizada a cada nota
-  results/experimento5g/parte<k>/          o grafo da parte k, quando ela fica pronta: notas.txt (os arquivos .xml
-                                           que entraram), grafo_completo.tsv e grafo_filtrado.tsv (triplas origem,
-                                           tipo, destino, sem cabeçalho, no formato que o PyKEEN lê) e entidades.json
-  results/experimento5g/prontas/           o mesmo, com todas as partes prontas juntas
-  results/experimento5g/LEIA-ME.md         o que é cada arquivo e a situação de cada parte, refeito por montar
-  results/experimento5g_resultados.json    medidas
-
-Uso:
-    python -X utf8 experimentos/05g_grafo_do_texto_27b.py ligar 1            # só a parte 1
-    python -X utf8 experimentos/05g_grafo_do_texto_27b.py ligar --montar     # todas as partes, na ordem, montando
-                                                                             # os grafos a cada parte pronta
-    python -X utf8 experimentos/05g_grafo_do_texto_27b.py montar
-Para pausar a parte ligar (por exemplo, para usar o computador em outra coisa pesada), crie um arquivo vazio
-chamado PAUSAR em results/experimento5g: ela para depois da nota em que está. Para continuar, apague o arquivo e
-rode a parte ligar de novo.
+Uso (com o Ollama rodando):
+    python experimentos/05g_grafo_do_texto_27b.py ligar --montar    # todas as partes; continua de onde parou
+    python experimentos/05g_grafo_do_texto_27b.py ligar 1           # só a parte 1
+    python experimentos/05g_grafo_do_texto_27b.py montar
+Para pausar, crie um arquivo vazio chamado PAUSAR em results/experimento5g.
 """
 import argparse
 import collections
@@ -196,9 +164,8 @@ def sem_literais(tripla):
 
 
 def montar_grafo(notas, registros, pasta):
-    """Os grafos completo e filtrado das notas ({arquivo: nota marcada}), como no 5d, mas sem as ligações que tocam
-    valores ou tempos. Grava os dois grafos, as entidades e a lista das notas na pasta e devolve as triplas de cada
-    grafo, com as notas em que cada uma aparece."""
+    """Grava os grafos completo e filtrado das notas, sem as ligações que tocam valores ou tempos, e devolve as triplas de
+    cada grafo com as notas em que aparecem."""
     triplas = {"completo": collections.defaultdict(set), "filtrado": collections.defaultdict(set)}
     formas, notas_da_entidade = collections.defaultdict(collections.Counter), collections.defaultdict(set)
     for arquivo, n in sorted(notas.items()):

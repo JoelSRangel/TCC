@@ -1,69 +1,18 @@
 """
-Experimento 5d: o grafo do texto das 998 notas.
+Experimento 5d: o grafo do texto das 998 notas, com o BioBERTpt e o qwen2.5:7b.
 
-O experimento 5c mostrou, nas 20 notas do piloto, que o caminho em duas etapas
-funciona: um modelo treinado (o BioBERTpt) faz a lista de conceitos de cada
-nota, com a categoria, e o modelo de linguagem (o qwen2.5:7b) liga esses
-conceitos. Aqui o mesmo caminho é aplicado às 998 notas para montar o grafo.
+As notas são divididas em 5 partes, e cada uma é marcada por um BioBERTpt treinado nas outras quatro. O modelo de linguagem
+liga os conceitos marcados. Saem dois grafos: completo (todas as relações) e filtrado (só as que respeitam as regras de
+categoria do experimento 5b; as de direção trocada são invertidas).
 
-Um modelo que marcasse as notas em que foi treinado só repetiria as
-anotações. Por isso as notas são sorteadas em 5 partes e são treinados 5
-modelos: cada um treina nas outras 4 partes (90% para treinar e 10% para
-escolher a época, como no 5c) e marca a parte que não viu. Assim cada nota é
-marcada como seria uma nota nova, que o modelo nunca viu.
+Saídas:
+    results/experimento5d/            conceitos e relações por nota, grafos (.tsv: origem, tipo, destino) e entidades
+    results/experimento5d_resultados.json
+    ~/tcc_modelos/experimento5d_parte<k>
 
-Duas diferenças do 5c, vistas nas primeiras notas da parte 1:
-  - O modelo às vezes marca só um pedaço de uma palavra ("ONGE" em "LONGE"),
-    o que as anotações nunca fazem. Os trechos marcados são estendidos até
-    as bordas das palavras antes de virar a lista de conceitos.
-  - Cada pedido ao modelo de linguagem tem até 40 conceitos da lista: as
-    notas com listas mais longas vão em pedaços de frases inteiras, cada um
-    com o próprio limite de 30 relações; as outras vão inteiras, como no 5c.
-    O limite começou em 55 conceitos, mas as notas da parte 1 ligadas
-    inteiras com 41 a 55 conceitos chegaram muito mais vezes ao limite de 30
-    relações que os pedaços, e foram ligadas de novo em pedaços.
-O resultado de montar mostra a marcação com e sem o ajuste às palavras, e as
-relações das notas inteiras, das notas em pedaços e das notas ligadas das
-duas formas.
-
-O script tem três partes:
-  treinar   (WSL) treina os 5 modelos e salva os conceitos de cada parte
-  ligar     (Windows) manda a lista de cada nota para o modelo de linguagem;
-            espera cada parte ficar pronta, então pode rodar junto com o treino
-  montar    (qualquer Python) junta as notas no grafo e mede o resultado
-Se forem interrompidas, treinar e ligar continuam de onde pararam.
-
-O grafo: cada entidade é um conceito marcado, com a chave "texto normalizado
-|categoria" (como a do grafo das anotações, que usa "texto|tipo"), e cada
-relação do modelo de linguagem vira uma tripla (origem, tipo, destino). As
-pontas de cada relação são ligadas ao conceito da lista da nota com o mesmo
-texto ou, se não houver, ao primeiro que case (a mesma escolha das regras de
-categoria do experimento 5b); a ponta que não casa com nenhum fica com a
-categoria "sem_categoria". Saem dois grafos:
-  completo  todas as relações
-  filtrado  só as que respeitam as regras de categoria do experimento 5b
-            (as de direção trocada entram invertidas)
-Para comparar, montar mede também o grafo das anotações, com a chave do
-experimento 1 e com a mesma chave do grafo do texto. As medidas da marcação e
-das relações são dadas sem as 20 notas do piloto, que serviram para ajustar
-os pedidos ao modelo de linguagem, e só nelas, para comparar com o 5c.
-
-Saídas (não versionadas):
-  results/experimento5d/conceitos_parte<k>.json  conceitos marcados nas notas da parte k
-  results/experimento5d/relacoes.jsonl           relações de cada nota, uma linha por nota
-  results/experimento5d/grafo_completo.tsv       triplas (origem, tipo, destino), sem cabeçalho,
-  results/experimento5d/grafo_filtrado.tsv       no formato que o PyKEEN lê
-  results/experimento5d/entidades.json           texto, categoria e notas de cada entidade
-  results/experimento5d_resultados.json          medidas
-  ~/tcc_modelos/experimento5d_parte<k>           os 5 modelos (fora do repositório)
-
-Uso:
-    # no WSL, no ambiente conda do projeto
-    conda activate tcc_graphs
-    python experimentos/05d_grafo_do_texto.py treinar
-    # no Windows, com o Ollama rodando e o qwen2.5:7b baixado
-    python experimentos/05d_grafo_do_texto.py ligar
-    # em qualquer Python, depois das duas
+Uso (treinar e ligar continuam de onde pararam):
+    python experimentos/05d_grafo_do_texto.py treinar    # ambiente conda
+    python experimentos/05d_grafo_do_texto.py ligar      # com o Ollama rodando e o qwen2.5:7b baixado
     python experimentos/05d_grafo_do_texto.py montar
 """
 import argparse
@@ -87,9 +36,7 @@ SAIDA_JSON = os.path.join(RAIZ, "results", "experimento5d_resultados.json")
 PASTA_MODELOS = os.path.join(os.path.expanduser("~"), "tcc_modelos")
 PARTES = 5
 SEM_CATEGORIA = "sem_categoria"
-# No piloto do 5c, o modelo de linguagem achou 52% das relações anotadas nas notas com menos de 55 conceitos e
-# 28% nas outras, e as notas com mais conceitos chegam mais vezes ao limite de relações por resposta. Por isso
-# a nota vai inteira só quando a lista cabe num pedido; se não, vai em pedaços de frases inteiras
+# Com listas longas o modelo acha menos relações: acima deste limite, a nota vai em pedaços de frases inteiras
 CONCEITOS_POR_PEDIDO = 40
 
 
@@ -125,9 +72,8 @@ def salvar(dados, caminho):
 
 
 def ajustar_as_palavras(texto, spans):
-    """Os trechos marcados, estendidos até as bordas das palavras. O modelo às vezes marca só um pedaço de uma
-    palavra (por exemplo, "ONGE" em "LONGE" ou "pre" e "scrição medica" em "prescrição medica"), o que as
-    anotações nunca fazem. Trechos que passam a se sobrepor viram um só, com a categoria do mais longo."""
+    """Estende os trechos marcados até as bordas das palavras. Trechos que se sobrepõem viram um só, com a categoria do
+    mais longo."""
     ajustados = []
     for inicio, fim, categoria in sorted(spans):
         while inicio > 0 and texto[inicio - 1].isalnum() and texto[inicio].isalnum():
@@ -202,8 +148,7 @@ def treinar():
 
 
 def todos_os_registros():
-    """Os registros das notas ligadas, na ordem em que foram gravados. Uma linha cortada (se o computador
-    desligou no meio da gravação) é ignorada, e a nota é ligada de novo."""
+    """Os registros das notas ligadas, na ordem em que foram gravados; uma linha cortada é ignorada."""
     registros = []
     if os.path.exists(SAIDA_RELACOES):
         with open(SAIDA_RELACOES, encoding="utf-8") as f:
@@ -221,9 +166,7 @@ def registros_de_relacoes():
 
 
 def em_dia(registro, item):
-    """Se a nota marcada (item) foi ligada sem erro e do jeito de agora. As notas com mais de CONCEITOS_POR_PEDIDO
-    conceitos ligadas inteiras, de quando o limite era maior, são ligadas de novo em pedaços (a não ser a nota
-    que não dá para cortar em frases, que vai inteira mesmo)."""
+    """Se a nota já foi ligada, sem erro e com o limite atual de conceitos por pedido."""
     if registro.get("erro"):
         return False
     if registro["pedidos"] > 1 or len(registro["conceitos"]) <= CONCEITOS_POR_PEDIDO:
@@ -327,9 +270,8 @@ def mencoes_da_lista(texto, spans, conceitos):
 
 
 def pedidos(item, nota):
-    """Os pedidos ao modelo de linguagem para uma nota marcada e a lista de conceitos dela. Com até
-    CONCEITOS_POR_PEDIDO conceitos, é um pedido só, com a nota inteira, como no 5c; com mais, um pedido por
-    pedaço de frases inteiras, cada um com os conceitos marcados nele."""
+    """Os pedidos para uma nota e a lista de conceitos dela: a nota inteira, se a lista couber em um pedido, ou um pedido
+    por pedaço de frases inteiras."""
     texto, spans, conceitos = conceitos_da_nota(item)
     if len(conceitos) <= CONCEITOS_POR_PEDIDO:
         return [categorias.prompt_relacoes(nota, [(c["texto"], grupos_do_conceito(c)) for c in conceitos])], conceitos
@@ -343,8 +285,8 @@ def pedidos(item, nota):
 
 
 def ponta(texto, conceitos):
-    """Chave da entidade de uma ponta da relação: o conceito da lista com o mesmo texto ou, se não houver, o
-    primeiro que case (a mesma escolha de grupos_da_ponta no experimento 5b); sem nenhum, o próprio texto."""
+    """Chave da entidade de uma ponta da relação: o conceito da lista com o mesmo texto, o primeiro que case ou, sem
+    nenhum, o próprio texto."""
     t = piloto.normalizar(texto)
     if t not in conceitos:
         t = next((c for c in conceitos if piloto.casa(c, t, True)), t)

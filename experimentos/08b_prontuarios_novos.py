@@ -1,35 +1,16 @@
 """
-Experimento 8b: prontuários novos pelo fluxo inteiro (passo 10 do experimento 8).
+Experimento 8b: dois prontuários fora do treino passam pelo fluxo inteiro.
 
-O experimento 8 mediu o fluxo numa simulação. Aqui ele é usado de verdade, em prontuários que nunca entraram em nenhum
-grafo: as 2 notas de data/raw/teste e, se for pedido, qualquer nota em .txt.
-  1. o modelo de vetores que foi melhor no filtro do experimento 8 é treinado com todas as anotações (o grafo inicial);
-  2. o BioBERTpt do experimento 5d marca os conceitos do prontuário;
-  3. o qwen3.5:27b propõe as ligações, com o mesmo pedido do 5g;
-  4. cada ligação vai para um grupo: já está no grafo, conceito novo ou avaliável; as avaliáveis com nota acima do corte
-     entram e as outras vão para revisão. O corte é a nota mediana das ligações avaliáveis do experimento 8, ou seja,
-     o de manter as 50% melhores.
+O BioBERTpt marca os conceitos, o qwen3.5:27b propõe as ligações e o melhor modelo do experimento 8, treinado com todas as
+anotações, decide: entram no grafo as ligações com nota acima da mediana das avaliáveis, e as outras vão para revisão.
 
-O script tem quatro partes, porque o treino e o BioBERTpt usam o PyTorch do WSL e o qwen3.5:27b usa o Ollama do Windows:
-  treinar  (WSL)      treina o modelo final e calcula o corte
-  marcar   (WSL)      marca os conceitos de cada prontuário
-  ligar    (Windows)  manda cada prontuário ao qwen3.5:27b
-  decidir  (WSL)      separa as ligações e grava o que entraria no grafo
-
-Saídas (não versionadas; têm conceitos das notas), em results/experimento8/fluxo/:
-  modelo_final.pt, modelo_final_mapas.json   o modelo final
-  <prontuário>.json                          conceitos marcados e ligações propostas
-  <prontuário>_decisoes.txt                  o que entra, o que vai para revisão e o que tem conceito novo
-  resumo.json                                só contagens
+Saídas: results/experimento8/fluxo/
 
 Uso:
-    # no WSL, no ambiente conda do projeto
-    python experimentos/08b_prontuarios_novos.py treinar
+    python experimentos/08b_prontuarios_novos.py treinar                                # ambiente conda
     python experimentos/08b_prontuarios_novos.py marcar data/raw/teste/8907.xml data/raw/teste/8908.xml
-    # no Windows, com o Ollama aberto
-    python -X utf8 experimentos/08b_prontuarios_novos.py ligar
-    # no WSL de novo
-    python experimentos/08b_prontuarios_novos.py decidir
+    python experimentos/08b_prontuarios_novos.py ligar                                  # com o Ollama rodando
+    python experimentos/08b_prontuarios_novos.py decidir                                # ambiente conda
 """
 import argparse
 import glob

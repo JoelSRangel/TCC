@@ -1,52 +1,24 @@
-"""
-Item 8 do plano de acao pos-banca: prototipo de RAG (Retrieval-Augmented
-Generation) usando o grafo de conhecimento clinico como fonte de contexto.
-
-Combina duas fontes de evidencia para uma pergunta em linguagem natural:
-1. Relacoes diretas no grafo (Cypher) a partir das entidades mencionadas
-   na pergunta -- evidencia estrutural, explicita no corpus.
-2. Vizinhos mais proximos no espaco de embeddings RotatE (similaridade de
-   cosseno) -- evidencia semantica/latente, o que justifica o uso de Graph
-   Embeddings em veze so uma busca por texto no grafo.
-
-O reconhecimento de qual(is) entidade(s) a pergunta menciona e feito por
-correspondencia de substring do campo `text` de cada entidade dentro da
-pergunta (normalizado para maiusculas) -- suficiente para um prototipo
-leve sobre um vocabulario fixo e conhecido (o corpus SemClinBr), sem
-exigir um componente de NER a parte. Limitacao documentada: termos muito
-curtos ou genericos podem gerar falsos positivos; por isso ha um tamanho
-minimo de texto e uma deduplicacao de sobreposicoes (ver
-encontrar_entidades_mencionadas).
-"""
 import json
 import os
 
 import numpy as np
 from neo4j import GraphDatabase
 
-from config import NEO4J_URI, NEO4J_USER, NEO4J_PASSWORD
+from config import NEO4J_PASSWORD, NEO4J_URI, NEO4J_USER
 
 EMBEDDINGS_PATH = os.path.join("results", "rag_embeddings.npz")
 METADATA_PATH = os.path.join("results", "rag_entity_metadata.json")
-
-# Similaridade de cosseno minima para um vizinho semantico entrar no
-# contexto. Achado ao testar o prototipo (pergunta sobre "QUEIXA", ver
-# plano de acao): os vizinhos mais proximos no espaco RotatE apareciam com
-# similaridade de ~0,29-0,35 (escala -1 a 1) -- fraca em termos absolutos,
-# mas o LLM tratava esse numero como evidencia forte por vir quantificado,
-# e chegava a preferi-lo a uma relacao direta do grafo (evidencia bem mais
-# confiavel). Filtrar abaixo deste limiar evita apresentar ruido do espaco
-# latente como se fosse sinal -- consistente com o proprio Silhouette baixo
-# medido nos itens 4/5 (o espaco nao e fortemente discriminativo).
 SIMILARIDADE_MINIMA = 0.5
 
 
 class GraphRAGRetriever:
+    """Busca no grafo o contexto de uma pergunta: relações diretas e conceitos de vetor parecido."""
+
     def __init__(self):
         if not os.path.exists(EMBEDDINGS_PATH) or not os.path.exists(METADATA_PATH):
             raise FileNotFoundError(
-                f"Embeddings/metadados do RAG nao encontrados em '{os.path.dirname(EMBEDDINGS_PATH)}'. "
-                "Rode 'python treinar_embeddings_rag.py' antes de usar o prototipo."
+                f"Vetores não encontrados em '{os.path.dirname(EMBEDDINGS_PATH)}'. "
+                "Rode 'python -m src.rag_embeddings' antes."
             )
 
         dados = np.load(EMBEDDINGS_PATH, allow_pickle=True)
@@ -63,13 +35,7 @@ class GraphRAGRetriever:
         self.driver.close()
 
     def encontrar_entidades_mencionadas(self, pergunta, max_entidades=3):
-        """
-        Para cada entidade do grafo, checa se o texto dela aparece dentro
-        da pergunta. Prioriza textos mais longos primeiro (evita que um
-        termo curto e generico, contido dentro de um termo mais
-        especifico, "roube" o match), e descarta candidatos cujo texto
-        esteja contido em outro ja selecionado.
-        """
+        """Entidades cujo texto aparece na pergunta, dos textos mais longos para os mais curtos."""
         pergunta_normalizada = pergunta.upper()
         candidatos = []
         for entity_id, meta in self.metadata.items():
@@ -91,7 +57,7 @@ class GraphRAGRetriever:
         return selecionados
 
     def vizinhos_diretos(self, entity_id, limite=5):
-        """Relacoes explicitas no grafo (1 salto), nos dois sentidos."""
+        """Relações da entidade no grafo, nos dois sentidos."""
         query = """
         MATCH (e:Entidade {id: $id})-[r:CONECTA_A]-(vizinho:Entidade)
         RETURN vizinho.id AS id, vizinho.text AS text, vizinho.tag_type AS tag_type,
@@ -103,21 +69,7 @@ class GraphRAGRetriever:
         return [dict(r) for r in registros]
 
     def vizinhos_semanticos(self, entity_id, top_k=5, similaridade_minima=SIMILARIDADE_MINIMA):
-        """
-        Vizinhos mais proximos no espaco RotatE (cosseno; os vetores ja
-        estao normalizados L2 pelo treinamento, entao o produto interno e
-        diretamente a similaridade de cosseno), excluindo a propria
-        entidade. Evidencia que a busca puramente estrutural (so arestas
-        explicitas) nao captura: conceitos semanticamente parecidos mesmo
-        sem relacao direta anotada no corpus.
-
-        Descarta candidatos com similaridade abaixo de
-        `similaridade_minima` (ver SIMILARIDADE_MINIMA acima) -- um vizinho
-        "mais proximo" ainda pode estar longe em termos absolutos, e nesse
-        caso e melhor nao devolver nada do que devolver ruido travestido de
-        evidencia quantificada. Pode retornar uma lista vazia (entidade sem
-        vizinhos suficientemente proximos no espaco latente).
-        """
+        """Entidades de vetor mais parecido (cosseno), com similaridade de pelo menos similaridade_minima."""
         if entity_id not in self.id_to_index:
             return []
         idx = self.id_to_index[entity_id]
@@ -132,8 +84,6 @@ class GraphRAGRetriever:
                 continue
             sim = float(similaridades[i])
             if sim < similaridade_minima:
-                # ordem e decrescente por similaridade -- assim que cai
-                # abaixo do limiar, todo o resto tambem cai.
                 break
             meta = self.metadata.get(candidato_id, {})
             resultados.append({
@@ -148,15 +98,7 @@ class GraphRAGRetriever:
 
     def montar_contexto(self, pergunta, max_entidades=3, vizinhos_diretos_por_entidade=5,
                          vizinhos_semanticos_por_entidade=5, similaridade_minima=SIMILARIDADE_MINIMA):
-        """
-        Orquestra a recuperacao: identifica entidades mencionadas na
-        pergunta, busca vizinhos diretos (estrutural) e semanticos
-        (embeddings, filtrados por similaridade_minima) para cada uma, e
-        monta o texto de contexto em portugues a ser injetado no prompt do
-        LLM. Retorna (contexto_texto, detalhes) -- detalhes e usado pela
-        interface para exibir o que foi recuperado, separado da resposta
-        final do LLM.
-        """
+        """O texto do contexto para o modelo de linguagem e os detalhes do que foi encontrado, para a interface."""
         entidades = self.encontrar_entidades_mencionadas(pergunta, max_entidades=max_entidades)
 
         linhas_contexto = []

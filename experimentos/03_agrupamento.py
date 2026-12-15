@@ -1,30 +1,12 @@
 """
-Experimento 3: agrupamento com os vetores dos modelos retreinados.
+Experimento 3: agrupamento com os vetores do experimento 1.
 
-Usa os vetores salvos pelo experimento 1 (um arquivo por modelo e semente)
-e calcula, para cada um:
-  1. Separação das 85 categorias semânticas: Silhouette (distância de
-     cosseno, amostra de 3.000 entidades, semente 42) e Davies-Bouldin,
-     com as categorias como grupos.
-  2. K-means com K = 2 a 10, 15, 20, 25, 30 e 85 (10 inicializações, semente
-     igual à do modelo), avaliado pelo Silhouette e pelo Davies-Bouldin.
-  3. Vizinho mais próximo: para cada entidade, a similaridade de cosseno
-     com a entidade mais parecida; reporta a mediana e a fração de
-     entidades com vizinho de similaridade 0,5 ou mais, ao lado do mesmo
-     cálculo para vetores aleatórios do mesmo tamanho (semente 1). É a
-     medida usada no protótipo de RAG.
+Para cada modelo e semente, mede Silhouette e Davies-Bouldin das categorias semânticas, o K-means com K de 2 a 10, 15, 20,
+25, 30 e 85, e a similaridade de cada entidade com a mais próxima, ao lado da de vetores ao acaso.
 
-A preparação dos vetores é a mesma de cluster_benchmark.py: nos modelos
-complexos, a parte real e a imaginária são concatenadas; todos os vetores
-são normalizados para comprimento 1; e as categorias são reduzidas pela
-mesma regra de normalize_tag() (85 categorias). O resultado de cada modelo
-é a média e o desvio padrão entre as sementes.
+Saída: results/experimento3_agrupamento_<origem>.json
 
-Saída (não versionada):
-  results/experimento3_agrupamento_<origem>.json
-
-Uso, no ambiente conda do projeto (no WSL):
-    conda activate tcc_graphs
+Uso (ambiente conda):
     python experimentos/03_agrupamento.py                          # vetores da grade ampliada
     python experimentos/03_agrupamento.py --origem experimento1    # vetores da grade básica
 """
@@ -49,7 +31,7 @@ MARCADORES = {"Abbreviation", "Negation"}
 
 
 def categoria(tag_bruta):
-    """Mesma regra de normalize_tag() em cluster_benchmark.py."""
+    """O tipo semântico principal: o primeiro que não é marcador de abreviação nem de negação."""
     partes = []
     for parte in (tag_bruta or "").split("|"):
         if parte not in partes:

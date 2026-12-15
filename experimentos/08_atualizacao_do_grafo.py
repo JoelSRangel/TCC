@@ -1,57 +1,21 @@
 """
-Experimento 8: atualizar o grafo com prontuários novos.
+Experimento 8: os modelos de vetores julgam as ligações propostas para um prontuário novo.
 
-O grafo serve para a busca, e os modelos de vetores ajudam a decidir o que entra nele. A clínica tem um grafo inicial,
-revisado por pessoas; quando chega um prontuário novo, o BioBERTpt marca os conceitos, a LLM propõe as ligações e o
-modelo de vetores dá uma nota a cada ligação, pelo que o grafo já sabe. Nota alta entra no grafo, e nota baixa vai para
-revisão. O modelo também sugere ligações que a LLM não fez.
+Validação cruzada nas 5 partes do experimento 5d: o grafo inicial são as anotações de quatro partes, e as ligações propostas
+são as do grafo completo do 5g para as notas da quinta. Cada ligação já está no grafo, é avaliável (dois conceitos
+conhecidos, ainda não ligados) ou tem um conceito novo. A nota de uma ligação avaliável é o percentil do destino entre os
+conceitos que o modelo ordena para a origem, no melhor dos dois sentidos.
 
-Simulação. As notas são divididas nas mesmas 5 partes do experimento 5d. O grafo inicial são as anotações dos
-especialistas em 4 partes (a chave dos conceitos é a do experimento 1), e as notas da 5ª parte chegam como prontuários
-novos; depois as partes trocam de lugar. As ligações propostas são as do grafo completo do 5g para aquela nota, e o
-gabarito são as anotações da própria nota, comparadas como no experimento 5 (nos dois sentidos e aceitando textos que
-casam em parte). As 20 notas do piloto e as 2 de exemplo do 5g ficam no grafo inicial, mas não contam na medida.
+Saídas:
+    results/experimento8/
+    results/experimento8_resultados.json e results/experimento8_base_llm_resultados.json
+    results/experimento8_comparacao_das_bases.json
 
-Cada ligação proposta cai em um de três grupos, pelo texto dos dois conceitos:
-  já no grafo     os dois conceitos já estão ligados no grafo inicial
-  avaliável       os dois conceitos estão no grafo inicial, mas não ligados entre si: o modelo dá uma nota
-  conceito novo   algum dos dois não está no grafo inicial: o modelo não tem como avaliar
-Só o grupo avaliável passa pelo filtro; os outros dois ficam como estão.
-
-A nota de uma ligação é o percentil do conceito de destino entre todos os conceitos que o modelo ordena para a origem:
-1 é o mais provável de todos. Vale o melhor dos dois sentidos, e, quando um texto corresponde a mais de uma entidade (o
-mesmo texto com categorias diferentes), a melhor combinação. A ligação "nega" da LLM é avaliada como negation_of, e as
-outras, como associated_with.
-
-Técnicas: TransE, ComplEx e RotatE com a configuração escolhida no experimento 1 (grade ampliada), e Node2Vec com os
-parâmetros de src/embeddings.py (a implementação do experimento 7), que usa o cosseno e não distingue os tipos de
-ligação. Duas regras simples, sem vetores, servem de comparação: o número de vizinhos em comum dos dois conceitos e o
-produto dos números de vizinhos (popularidade).
-
-Medidas:
-  filtro       AUC (a chance de uma ligação certa ter nota maior que uma errada; 0,5 é o acaso); e, mantendo só as 25%,
-               50% ou 75% de maior nota, quantas batem com as anotações e quantas das certas ficam
-  fluxo        as ligações confirmadas e as ligações anotadas encontradas no fluxo inteiro, antes e depois do filtro
-  complemento  as 5 sugestões de maior nota por nota, entre pares de conceitos conhecidos que a LLM não ligou e que o
-               grafo inicial não liga: quantas batem com as anotações, comparadas com sugerir ao acaso
-
-O grafo inicial pode ser outro: com --base llm, ele é o grafo que a LLM montou (o completo do 5g) nas 4 partes, os modelos
-usam a configuração escolhida no experimento 6 e cada ligação é avaliada com o seu próprio tipo. As ligações propostas e o
-gabarito são os mesmos. Como os grupos dependem do grafo inicial, comparar também mede as duas bases nas ligações que são
-avaliáveis nas duas, com o intervalo de 95% da diferença.
-
-Saídas (não versionadas):
-  results/experimento8/modelos/          os modelos treinados em cada parte, inteiros, com os mapas de conceitos
-  results/experimento8/                  números por nota e parte, sem texto das notas (base_llm/: o mesmo, com o grafo da LLM)
-  results/experimento8_resultados.json   a tabela final (experimento8_base_llm_resultados.json: com o grafo da LLM)
-  results/experimento8_comparacao_das_bases.json   as duas bases nas mesmas ligações
-
-Uso, no ambiente conda do projeto (no WSL):
-    conda activate tcc_graphs
-    python experimentos/08_atualizacao_do_grafo.py avaliar --rapido   # testa o código numa parte, com 20 épocas
-    python experimentos/08_atualizacao_do_grafo.py avaliar            # continua de onde parou, se for interrompido
-    python experimentos/08_atualizacao_do_grafo.py avaliar --base llm # o mesmo, com o grafo da LLM como grafo inicial
-    python experimentos/08_atualizacao_do_grafo.py comparar           # as tabelas finais, com o que já foi salvo
+Uso (ambiente conda):
+    python experimentos/08_atualizacao_do_grafo.py avaliar               # continua de onde parou
+    python experimentos/08_atualizacao_do_grafo.py avaliar --base llm    # com o grafo do texto como grafo inicial
+    python experimentos/08_atualizacao_do_grafo.py avaliar --rapido      # testa o código
+    python experimentos/08_atualizacao_do_grafo.py comparar              # as tabelas finais
 """
 import argparse
 import collections
@@ -104,7 +68,7 @@ retreino, g5, casa, texto_da = sugestao.retreino, sugestao.g5, sugestao.casa, su
 piloto, grafo, ligacoes = g5.piloto, g5.grafo, g5.ligacoes
 
 
-# ---------------------------------------------------------------- a chegada dos prontuários
+# A chegada dos prontuários
 def pares_anotados(caminho):
     """Os pares de conceitos ligados nas anotações da nota, sem direção e sem repetir."""
     pares, vistos = [], set()
@@ -166,7 +130,7 @@ def preparar_parte(k, notas, por_nota, propostas, fora, base):
     return triplas, vizinhos, numeros, conteudo
 
 
-# ---------------------------------------------------------------- as notas de cada técnica
+# As notas de cada técnica
 def percentil(pontos):
     """A posição de cada conceito na ordem do modelo, de 0 (o último) a 1 (o primeiro)."""
     return rankdata(pontos, method="average").astype(np.float32) / len(pontos)
@@ -268,7 +232,7 @@ def avaliar(args):
     comparar(pasta, os.path.join(pasta, "resultados.json") if args.rapido else configuracao["saida"])
 
 
-# ---------------------------------------------------------------- a tabela
+# A tabela
 def auc(certas, notas):
     postos = rankdata(notas)
     n1 = certas.sum()

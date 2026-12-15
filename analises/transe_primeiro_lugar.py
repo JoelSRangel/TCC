@@ -1,18 +1,10 @@
 """
-Por que o TransE tem Hits@1 igual a zero no experimento 1?
+Por que o Hits@1 do TransE é zero: em quantas previsões o primeiro colocado é a própria entidade da pergunta.
 
-Hipótese: o candidato que o TransE põe em primeiro lugar é quase sempre a própria entidade da pergunta. Para completar
-(origem, relação, ?), ele procura o vetor mais próximo de origem + relação, e a própria origem costuma ser o mais
-próximo. A avaliação padrão não retira esse candidato.
+Treina o TransE e o RotatE com a configuração do experimento 1 (semente 0) e mede Hits@1 e Hits@10 com e sem a própria
+entidade entre os candidatos.
 
-O script treina o TransE com a configuração escolhida no experimento 1 (semente 0, mesma divisão) e mede, no teste:
-  - em quantas previsões o primeiro colocado é a própria entidade da pergunta;
-  - o Hits@1 e o Hits@10 da avaliação padrão (filtrada) e os mesmos valores sem a própria entidade entre os candidatos.
-Faz o mesmo com o RotatE, para comparar.
-
-Uso, no ambiente conda do projeto (no WSL):
-    conda activate tcc_graphs
-    python analises/transe_primeiro_lugar.py
+Uso (ambiente conda): python analises/transe_primeiro_lugar.py
 """
 import collections
 import importlib.util
@@ -36,7 +28,7 @@ def carregar(nome, arquivo):
 
 
 def medir(modelo, teste, conhecidas):
-    """Para as duas direções de cada tripla de teste: o primeiro colocado é a própria entidade? E os acertos com e sem ela."""
+    """Acertos nas duas direções de cada tripla de teste, com e sem a própria entidade entre os candidatos."""
     saida = collections.Counter()
     modelo.eval()
     with torch.no_grad():
@@ -45,7 +37,7 @@ def medir(modelo, teste, conhecidas):
             for i, tripla in enumerate(teste.tolist()):
                 s = pontos[i].clone()
                 outras = conhecidas[lado][(tripla[colunas[0]], tripla[colunas[1]])] - {tripla[alvo]}
-                s[list(outras)] = float("-inf")  # avaliação filtrada: saem as outras respostas verdadeiras
+                s[list(outras)] = float("-inf")  # avaliação filtrada
                 saida["previsões"] += 1
                 saida["a própria entidade em 1º"] += int(s.argmax()) == tripla[propria]
                 posicao = int((s > s[tripla[alvo]]).sum()) + 1

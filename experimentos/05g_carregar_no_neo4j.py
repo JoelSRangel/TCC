@@ -1,29 +1,15 @@
 """
-Carrega no Neo4j o grafo do experimento 5g, para ver e consultar pelo Neo4j Browser.
+Carrega no Neo4j o grafo do experimento 5g, para consulta no Neo4j Browser.
 
-O grafo das anotações (experimentos 1 a 4) fica no mesmo banco, em nós :Entidade ligados por :CONECTA_A, e o resto
-do projeto só lê esses dois (o GDS projeta Entidade e CONECTA_A, e o cluster_benchmark.py lê os mesmos). O grafo do
-5g entra separado e não mexe neles:
-  - cada conceito é um nó com a categoria como rótulo (Doenca, Medicamento, SinalSintoma...), o texto mais comum em
-    name (o campo que o Neo4j Browser escreve no desenho), a chave "texto normalizado|categoria" em id, as notas em
-    que ele aparece e grafo = "5g";
-  - cada ligação tem o tipo do 5g (TRATA, TEM_RESULTADO, LOCALIZADO_EM, NEGA, ASSOCIADO_A), completo = true quando
-    ela está no grafo completo, filtrado = true quando está no filtrado e grafo = "5g".
-Quase sempre as duas marcas andam juntas, mas o filtro do 5d desvira as ligações que vieram com a direção trocada
-(RONCOS DIFUSOS tem_resultado AUSCULTA, no filtrado, vira AUSCULTA tem_resultado RONCOS DIFUSOS). Essas poucas
-ficam no banco nas duas direções: a do completo e a do filtrado.
-Cada carga apaga o 5g que já estava no banco e põe o novo, então dá para rodar de novo a cada parte que fica pronta.
+Cada conceito vira um nó com o grupo como rótulo (Doenca, Medicamento, SinalSintoma...) e grafo = "5g"; cada ligação traz
+completo = true ou filtrado = true, conforme o grafo em que está. Os nós :Entidade, do grafo das anotações, não são
+alterados. Cada carga substitui a anterior.
 
-Lê results/experimento5g/prontas/ (todas as partes prontas juntas) ou a pasta de uma parte. Fala com o Neo4j pela
-API HTTP (porta 7474), com o usuário e a senha do .env (NEO4J_USER e NEO4J_PASSWORD, os mesmos do config.py), e por
-isso não precisa do pacote neo4j. No fim, confere no banco o que foi carregado e mostra consultas para colar no Neo4j
-Browser.
-
-Uso:
-    python -X utf8 experimentos/05g_carregar_no_neo4j.py                 # carrega prontas/
-    python -X utf8 experimentos/05g_carregar_no_neo4j.py --pasta parte1  # só a parte 1
-    python -X utf8 experimentos/05g_carregar_no_neo4j.py --testar        # só lê e confere os arquivos
-    python -X utf8 experimentos/05g_carregar_no_neo4j.py --apagar        # tira o 5g do banco
+Uso (com o usuário e a senha do .env):
+    python experimentos/05g_carregar_no_neo4j.py                    # todas as partes
+    python experimentos/05g_carregar_no_neo4j.py --pasta parte1     # só uma parte
+    python experimentos/05g_carregar_no_neo4j.py --testar           # só lê e confere os arquivos
+    python experimentos/05g_carregar_no_neo4j.py --apagar           # tira o grafo 5g do banco
 """
 import argparse
 import base64

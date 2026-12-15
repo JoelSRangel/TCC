@@ -1,53 +1,14 @@
 """
-Experimento 5 (piloto): montar o grafo a partir do texto das notas.
+Experimento 5 (piloto): relações extraídas do texto de 20 notas por um modelo de linguagem.
 
-O grafo dos experimentos anteriores vem das anotações do SemClinBr, feitas
-à mão: só tem dois tipos de relação ("associado a" e "negação de"), e 65%
-dos conceitos ligados têm um único vizinho. Esta é uma metodologia
-adicional: um modelo de linguagem lê o texto de cada nota e extrai as
-relações, com tipos mais ricos. As anotações do SemClinBr servem de
-gabarito.
+Compara duas formas: livre (o modelo recebe só o texto) e guiada (recebe também os conceitos dos anotadores). O gabarito
+são as anotações do SemClinBr. Os textos são comparados sem acentos nem pontuação, de forma exata ou parcial.
 
-Duas formas de extração, com cada modelo de linguagem:
-  livre    o modelo recebe só o texto e encontra os conceitos e as relações
-  guiada   o modelo recebe também os conceitos marcados pelos anotadores e
-           só decide as relações entre eles
+Saídas: results/experimento5_piloto.json e results/experimento5_relacoes_para_avaliar.csv
 
-Medidas, comparando com as anotações das mesmas notas:
-  conceitos no texto        fração dos conceitos extraídos que aparecem no
-                            texto da nota (os outros foram inventados)
-  conceitos anotados achados  fração dos conceitos anotados que aparecem
-                            entre os extraídos (só na forma livre)
-  relações anotadas achadas fração das relações anotadas cujas duas pontas
-                            aparecem ligadas na extração, em qualquer
-                            sentido e com qualquer tipo
-  negações achadas          o mesmo, só para as negações, e com o tipo
-                            "nega" na extração
-  relações novas            extraídas que não estão nas anotações; uma
-                            amostra vai para um arquivo de avaliação
-                            humana, porque as anotações não cobrem tudo
-
-Comparação de textos: maiúsculas, sem acentos, sem pontuação e sem o que
-estiver entre parênteses. "Exata": textos iguais; "parcial": um contém o
-outro em palavras inteiras e cobre pelo menos metade das palavras dele
-(por exemplo, "acesso venoso periférico heparinizado" e "acesso venoso
-periférico"; uma frase inteira não casa com cada palavra que contém).
-
-Os modelos rodam no Ollama local (as notas não saem do computador), com
-temperatura 0 e resposta em JSON no formato pedido.
-
-Saídas (não versionadas):
-  results/experimento5_piloto.json
-  results/experimento5_relacoes_para_avaliar.csv   (abre no Excel)
-
-Uso, com o Ollama rodando e os modelos baixados (ollama pull llama3.2;
-ollama pull qwen2.5:7b). O script só usa a biblioteca padrão do Python, então
-roda no WSL e no Windows; o Ollama do Windows usa a placa de vídeo e é bem mais
-rápido que o do WSL, que só usa o processador. As respostas mudam um pouco de
-uma máquina para a outra, mesmo com temperatura 0 (na placa, as medidas do
-qwen2.5:7b ficaram até cerca de 2 pontos longe das do processador):
-    python experimentos/05_piloto_grafo_do_texto.py --notas 2   # teste rápido
-    python experimentos/05_piloto_grafo_do_texto.py             # 20 notas
+Uso (com o Ollama rodando; só a biblioteca padrão):
+    python experimentos/05_piloto_grafo_do_texto.py
+    python experimentos/05_piloto_grafo_do_texto.py --notas 2    # teste rápido
 """
 import argparse
 import collections
@@ -187,7 +148,7 @@ def perguntar(prompt, modelo, host, esquema, maximo_tokens=2000):
         except urllib.error.HTTPError:
             raise  # o servidor respondeu com erro: tentar de novo não adianta
         except (urllib.error.URLError, ConnectionError):
-            # o servidor do Ollama pode reiniciar no meio do piloto (aconteceu na primeira rodada): espera e tenta de novo
+            # o Ollama pode ter reiniciado: espera e tenta de novo
             if tentativa == TENTATIVAS - 1:
                 raise
             time.sleep(30)
