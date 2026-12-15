@@ -1,20 +1,10 @@
-# Ambientes virtuais e Python
 __pycache__/
 *.py[cod]
-*$py.class
 venv/
 .env
-.miniconda/
-
-# Dados (Melhor não subir se forem sensíveis)
-data/raw/
-data/processed/
-neo4j/data/
-
-# Logs e configurações do VS Code
 .vscode/
 *.log
 
-# Saidas dos benchmarks e experimentos (geradas pelos scripts, nao versionadas).
-# Varias tem texto das notas do SemClinBr, e o repositorio e publico.
+# Corpus e resultados contêm texto dos prontuários
+data/
 results/

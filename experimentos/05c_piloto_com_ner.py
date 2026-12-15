@@ -1,48 +1,19 @@
 """
-Experimento 5c (piloto): um modelo treinado para a etapa 1.
+Experimento 5c (piloto): o BioBERTpt marca os conceitos, e o modelo de linguagem os liga.
 
-No experimento 5b, o modelo de linguagem ligou bem os conceitos quando recebeu
-a lista dos anotadores (48% das relações anotadas), mas foi fraco para fazer a
-lista sozinho (27%). Aqui, quem faz a lista é um modelo pequeno treinado com as
-anotações do SemClinBr para marcar os conceitos no texto (reconhecimento de
-entidades): o BioBERTpt (pucpr/biobertpt-all), um BERT para português clínico
-e biomédico, do mesmo grupo de pesquisa que criou o SemClinBr. Ele é treinado
-nas notas que não estão no piloto (90% para treinar, 10% para escolher a
-época) e avaliado nas mesmas 20 notas dos experimentos 5 e 5b. As categorias
-são os grupos do experimento 5b, mais "abreviatura" para os conceitos marcados
-só como abreviatura, sem tipo; quando um conceito tem tipos de grupos
-diferentes, vale o primeiro grupo na ordem do experimento 5b.
+As posições das anotações contam as quebras de linha CRLF do arquivo; por isso o texto da nota é lido direto dele, e não
+pelo leitor de XML, que as troca por LF.
 
-A etapa 2 é a mesma da versão com categorias do experimento 5b: o modelo de
-linguagem liga os conceitos da lista.
-
-O script tem duas partes, porque o treino usa o PyTorch do ambiente conda do
-WSL e a etapa 2 usa o Ollama do Windows, que o WSL não alcança:
-  treinar   treina o modelo, faz as listas das 20 notas e mede a etapa 1
-  ligar     manda cada lista para o modelo de linguagem e mede as relações
-
-Posições das anotações: os arquivos usam quebras de linha CRLF e as posições
-contam os dois caracteres, mas o leitor de XML troca CRLF por LF, o que
-desloca as posições. Por isso o texto da nota é lido direto do arquivo. As
-anotações cuja posição não bate com o texto são procuradas perto dela; as que
-não aparecem ficam de fora (o script conta quantas).
-
-Saídas:
-  results/experimento5c_ner.json     (não versionado)
-  ~/tcc_modelos/experimento5c_ner    (o modelo treinado, fora do repositório)
+Saídas: results/experimento5c_ner.json e ~/tcc_modelos/experimento5c_ner
 
 Uso:
-    # no WSL, no ambiente conda do projeto, com o pacote transformers instalado
-    conda activate tcc_graphs
-    python experimentos/05c_piloto_com_ner.py treinar
-    # no Windows, com o Ollama rodando e o qwen2.5:7b baixado
-    python experimentos/05c_piloto_com_ner.py ligar
+    python experimentos/05c_piloto_com_ner.py treinar    # ambiente conda
+    python experimentos/05c_piloto_com_ner.py ligar      # com o Ollama rodando e o qwen2.5:7b baixado
 """
 import argparse
 import glob
 import html
-import importlib.util
-import json
+import math
 import os
 import random
 import re
@@ -50,7 +21,8 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 
-RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from comum import RAIZ, carregar, ler_json, relativo, salvar_json
+
 SAIDA_JSON = os.path.join(RAIZ, "results", "experimento5c_ner.json")
 SAIDA_5B = os.path.join(RAIZ, "results", "experimento5b_categorias.json")
 PASTA_MODELO = os.path.join(os.path.expanduser("~"), "tcc_modelos", "experimento5c_ner")
@@ -64,25 +36,19 @@ TAXA = 5e-5
 TOKENS_POR_JANELA = 254  # mais os dois tokens especiais do BERT: 256
 SOBREPOSICAO = 64  # notas longas viram janelas que se sobrepõem
 
-
-def carregar(nome, arquivo):
-    spec = importlib.util.spec_from_file_location(nome, os.path.join(RAIZ, "experimentos", arquivo))
-    modulo = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(modulo)
-    return modulo
-
-
 # Grupos, gabarito, etapa 2 e medidas: os mesmos do experimento 5b (e, por ele, do 5)
-categorias = carregar("categorias", "05b_piloto_com_categorias.py")
+categorias = carregar("05b_piloto_com_categorias.py")
 piloto = categorias.piloto
 
 CATEGORIAS = (*categorias.GRUPOS, "abreviatura")
 ROTULOS = ("O", *(f"{prefixo}-{c}" for c in CATEGORIAS for prefixo in ("B", "I")))
+INDICE_DO_ROTULO = {r: i for i, r in enumerate(ROTULOS)}
 
 
 def texto_cru(arquivo):
     """Texto da nota como está no arquivo, com as quebras de linha CRLF que as posições das anotações contam."""
-    bruto = open(arquivo, "rb").read().decode("utf-8")
+    with open(arquivo, "rb") as f:
+        bruto = f.read().decode("utf-8")
     texto = re.search(r"<TEXT>(.*?)</TEXT>", bruto, re.S).group(1)
     return texto[9:-3] if texto.startswith("<![CDATA[") else html.unescape(texto)
 
@@ -97,26 +63,32 @@ def rotulo(tag):
     return next((g for g in categorias.GRUPOS if g in grupos), "abreviatura")
 
 
+def localizar(anotacao, texto):
+    """O trecho (início, fim) da anotação no texto cru, sem espaços nas pontas, e se ele está no lugar marcado, perto
+    dele ou fora do texto (aí não há trecho)."""
+    inicio, fim, alvo = int(anotacao.get("start")), int(anotacao.get("end")), html.unescape(anotacao.get("text") or "")
+    onde = "no_lugar"
+    if sem_espacos(texto[inicio:fim]) != sem_espacos(alvo):
+        i = texto.find(alvo, max(0, inicio - 30), fim + 30)
+        if i < 0:
+            return None, "fora"
+        inicio, fim, onde = i, i + len(alvo), "achadas_perto"
+    while inicio < fim and texto[inicio].isspace():
+        inicio += 1
+    while fim > inicio and texto[fim - 1].isspace():
+        fim -= 1
+    return (inicio, fim), onde
+
+
 def anotacoes_no_texto(arquivo, texto):
-    """(início, fim, categoria) de cada anotação no texto cru, e quantas foram achadas perto da posição marcada
-    ou ficaram de fora."""
+    """(início, fim, categoria) de cada anotação no texto cru, e quantas estavam no lugar marcado, perto dele ou
+    fora."""
     spans, contagem = [], {"no_lugar": 0, "achadas_perto": 0, "fora": 0}
     for a in ET.parse(arquivo).getroot().iter("annotation"):
-        inicio, fim, alvo = int(a.get("start")), int(a.get("end")), html.unescape(a.get("text") or "")
-        if sem_espacos(texto[inicio:fim]) == sem_espacos(alvo):
-            contagem["no_lugar"] += 1
-        else:
-            i = texto.find(alvo, max(0, inicio - 30), fim + 30)
-            if i < 0:
-                contagem["fora"] += 1
-                continue
-            inicio, fim = i, i + len(alvo)
-            contagem["achadas_perto"] += 1
-        while inicio < fim and texto[inicio].isspace():  # sem espaços nas pontas, como os trechos que o modelo marca
-            inicio += 1
-        while fim > inicio and texto[fim - 1].isspace():
-            fim -= 1
-        spans.append((inicio, fim, rotulo(a.get("tag"))))
+        lugar, onde = localizar(a, texto)
+        contagem[onde] += 1
+        if lugar:
+            spans.append((*lugar, rotulo(a.get("tag"))))
     return spans, contagem
 
 
@@ -228,6 +200,71 @@ def avaliar_notas(modelo, tokenizador, notas):
     return previstos, medidas(previstos, {n["arquivo"]: n["spans"] for n in notas})
 
 
+def montar_exemplos(tokenizador, notas):
+    """(ids, rótulos) de cada janela das notas; -100 nos tokens especiais, que não entram na perda."""
+    exemplos = []
+    for n in notas:
+        rotulos = [INDICE_DO_ROTULO[r] for r in rotular(n["offsets"], n["spans"])]
+        for a, b in janelas(len(n["ids"])):
+            exemplos.append(([tokenizador.cls_token_id, *n["ids"][a:b], tokenizador.sep_token_id],
+                             [-100, *rotulos[a:b], -100]))
+    return exemplos
+
+
+def sortear_lotes(exemplos, rng):
+    """Lotes de exemplos de tamanho parecido (menos enchimento), em ordem aleatória."""
+    ordem, lotes = list(exemplos), []
+    rng.shuffle(ordem)
+    for i in range(0, len(ordem), 50 * LOTE):
+        bloco = sorted(ordem[i:i + 50 * LOTE], key=lambda exemplo: len(exemplo[0]))
+        lotes += [bloco[k:k + LOTE] for k in range(0, len(bloco), LOTE)]
+    rng.shuffle(lotes)
+    return lotes
+
+
+def tensores(lote, enchimento):
+    """ids, máscara e alvos de um lote de exemplos."""
+    import torch
+
+    maior = max(len(x) for x, _ in lote)
+    ids = torch.full((len(lote), maior), enchimento)
+    mascara = torch.zeros((len(lote), maior), dtype=torch.long)
+    alvos = torch.full((len(lote), maior), -100)
+    for linha, (x, y) in enumerate(lote):
+        ids[linha, :len(x)], mascara[linha, :len(x)], alvos[linha, :len(y)] = torch.tensor(x), 1, torch.tensor(y)
+    return ids, mascara, alvos
+
+
+def perda_do_lote(modelo, lote, enchimento):
+    ids, mascara, alvos = tensores(lote, enchimento)
+    return modelo(input_ids=ids, attention_mask=mascara, labels=alvos).loss
+
+
+def criar_agenda(otimizador, passos):
+    """A taxa sobe nos primeiros 10% dos passos e depois desce até zero."""
+    import torch
+
+    aquecimento = max(1, passos // 10)
+    return torch.optim.lr_scheduler.LambdaLR(
+        otimizador, lambda p: min((p + 1) / aquecimento, max(0.0, (passos - p) / (passos - aquecimento))))
+
+
+def treinar_epoca(modelo, otimizador, agenda, perdas):
+    """Um passo do otimizador por lote. perdas: gerador que calcula a perda de cada lote. Devolve a perda média."""
+    import torch
+
+    modelo.train()
+    valores = []
+    for perda in perdas:
+        perda.backward()
+        torch.nn.utils.clip_grad_norm_(modelo.parameters(), 1.0)
+        otimizador.step()
+        agenda.step()
+        otimizador.zero_grad()
+        valores.append(perda.item())
+    return sum(valores) / len(valores)
+
+
 def treinar_modelo(tokenizador, treino, validacao, pasta):
     """Treina o modelo nas notas de treino e salva em `pasta` o da época com o maior F1 na validação.
     Devolve o histórico das épocas."""
@@ -235,64 +272,26 @@ def treinar_modelo(tokenizador, treino, validacao, pasta):
     import transformers
 
     torch.manual_seed(SEMENTE)
-    indice = {r: i for i, r in enumerate(ROTULOS)}
-    exemplos = []
-    for n in treino:
-        rotulos = [indice[r] for r in rotular(n["offsets"], n["spans"])]
-        for a, b in janelas(len(n["ids"])):
-            exemplos.append(([tokenizador.cls_token_id, *n["ids"][a:b], tokenizador.sep_token_id],
-                             [-100, *rotulos[a:b], -100]))
-
-    def lotes(rng):
-        """Lotes de exemplos de tamanho parecido (menos enchimento), em ordem aleatória."""
-        ordem = list(range(len(exemplos)))
-        rng.shuffle(ordem)
-        blocos = [sorted(ordem[i:i + 50 * LOTE], key=lambda k: len(exemplos[k][0]))
-                  for i in range(0, len(ordem), 50 * LOTE)]
-        saida = [bloco[i:i + LOTE] for bloco in blocos for i in range(0, len(bloco), LOTE)]
-        rng.shuffle(saida)
-        return saida
-
-    def tensores(lote):
-        maior = max(len(exemplos[k][0]) for k in lote)
-        ids = torch.full((len(lote), maior), tokenizador.pad_token_id)
-        mascara = torch.zeros((len(lote), maior), dtype=torch.long)
-        alvos = torch.full((len(lote), maior), -100)
-        for linha, k in enumerate(lote):
-            x, y = exemplos[k]
-            ids[linha, :len(x)], mascara[linha, :len(x)], alvos[linha, :len(y)] = torch.tensor(x), 1, torch.tensor(y)
-        return ids, mascara, alvos
-
+    exemplos = montar_exemplos(tokenizador, treino)
     modelo = transformers.AutoModelForTokenClassification.from_pretrained(
-        MODELO_BASE, num_labels=len(ROTULOS), id2label=dict(enumerate(ROTULOS)), label2id=indice)
+        MODELO_BASE, num_labels=len(ROTULOS), id2label=dict(enumerate(ROTULOS)), label2id=INDICE_DO_ROTULO)
     otimizador = torch.optim.AdamW(modelo.parameters(), lr=TAXA, weight_decay=0.01)
-    passos = EPOCAS * -(-len(exemplos) // LOTE)
-    aquecimento = passos // 10  # a taxa sobe nos primeiros 10% dos passos e depois desce até zero
-    agenda = torch.optim.lr_scheduler.LambdaLR(
-        otimizador, lambda p: min((p + 1) / aquecimento, max(0.0, (passos - p) / (passos - aquecimento))))
-    print(f"{len(exemplos)} janelas de treino; até {EPOCAS} épocas de {-(-len(exemplos) // LOTE)} lotes;"
+    lotes_por_epoca = math.ceil(len(exemplos) / LOTE)
+    agenda = criar_agenda(otimizador, EPOCAS * lotes_por_epoca)
+    print(f"{len(exemplos)} janelas de treino; até {EPOCAS} épocas de {lotes_por_epoca} lotes;"
           f" PyTorch {torch.__version__} com {torch.get_num_threads()} threads")
 
     historico, melhor_f1, sem_melhorar = [], -1.0, 0
     for epoca in range(1, EPOCAS + 1):
-        modelo.train()
-        perdas, inicio_epoca = [], time.time()
-        for numero, lote in enumerate(lotes(random.Random(SEMENTE + epoca)), 1):
-            ids, mascara, alvos = tensores(lote)
-            perda = modelo(input_ids=ids, attention_mask=mascara, labels=alvos).loss
-            perda.backward()
-            torch.nn.utils.clip_grad_norm_(modelo.parameters(), 1.0)
-            otimizador.step()
-            agenda.step()
-            otimizador.zero_grad()
-            perdas.append(perda.item())
-            if epoca == 1 and numero == 20:
-                print(f"   primeiros 20 lotes em {time.time() - inicio_epoca:.0f} s")
+        inicio = time.time()
+        lotes = sortear_lotes(exemplos, random.Random(SEMENTE + epoca))
+        perda = treinar_epoca(modelo, otimizador, agenda,
+                              (perda_do_lote(modelo, lote, tokenizador.pad_token_id) for lote in lotes))
         _, m = avaliar_notas(modelo, tokenizador, validacao)
         f1 = m["posicao_e_categoria"]["f1"]
-        historico.append({"epoca": epoca, "perda_media": sum(perdas) / len(perdas), "validacao": m,
-                          "minutos": round((time.time() - inicio_epoca) / 60, 1)})
-        print(f"   época {epoca}: perda {historico[-1]['perda_media']:.3f}; validação F1 {100 * f1:.1f}%"
+        historico.append({"epoca": epoca, "perda_media": perda, "validacao": m,
+                          "minutos": round((time.time() - inicio) / 60, 1)})
+        print(f"   época {epoca}: perda {perda:.3f}; validação F1 {100 * f1:.1f}%"
               f" (só posição {100 * m['so_posicao']['f1']:.1f}%); {historico[-1]['minutos']} min")
         if f1 > melhor_f1:
             melhor_f1, sem_melhorar = f1, 0
@@ -305,105 +304,104 @@ def treinar_modelo(tokenizador, treino, validacao, pasta):
     return historico
 
 
+def contar_anotacoes(notas):
+    """Quantas anotações foram achadas no lugar marcado, perto dele ou ficaram de fora."""
+    contagem = {k: sum(n["contagem"][k] for n in notas) for k in ("no_lugar", "achadas_perto", "fora")}
+    print(f"Anotações: {contagem['no_lugar']} no lugar marcado, {contagem['achadas_perto']} achadas perto,"
+          f" {contagem['fora']} de fora")
+    return contagem
+
+
+def descrever_marcacao(m):
+    """As medidas da marcação de conceitos em uma linha."""
+    pct, completa = piloto.pct, m["posicao_e_categoria"]
+    return (f"precisão {pct(completa['precisao']).strip()}, revocação {pct(completa['revocacao']).strip()},"
+            f" F1 {pct(completa['f1']).strip()} (só posição: F1 {pct(m['so_posicao']['f1']).strip()})")
+
+
+def avaliar_listas(notas, previstos):
+    """A lista de conceitos de cada nota, comparada com as anotações dela."""
+    avaliadas = []
+    for n in notas:
+        lista = lista_de_conceitos(n["texto"], previstos[n["arquivo"]])
+        nota = piloto.ler_nota(os.path.join(piloto.PASTA_XML, n["arquivo"]))
+        avaliadas.append({"arquivo": n["arquivo"], "conceitos": lista,
+                          "avaliacao_conceitos": categorias.avaliar_conceitos(nota, lista)})
+    return avaliadas
+
+
+def imprimir_listas(etapa_1):
+    print("\n== Etapa 1 nas 20 notas do piloto: lista do modelo treinado x lista do modelo de linguagem (5b)")
+    pct, do_5b = piloto.pct, ler_json(SAIDA_5B)["resumo"]["com categorias"]["etapa_1"]
+    for nome, r in (("modelo treinado", etapa_1), ("modelo de linguagem", do_5b)):
+        print(f"   {nome:20s} {r['conceitos_listados_por_nota']:5.1f} conceitos por nota;"
+              f" {pct(r['anotados_na_lista_parcial']).strip()} dos anotados na lista"
+              f" ({pct(r['anotados_na_lista_exata']).strip()} exata);"
+              f" categoria certa {pct(r['categoria_certa']).strip()}")
+    print(f"   erros de categoria mais comuns do modelo treinado: {etapa_1['erros_de_categoria_mais_comuns']}")
+
+
 def treinar():
     import torch
     import transformers
 
     transformers.logging.set_verbosity_error()
     tokenizador = transformers.AutoTokenizer.from_pretrained(MODELO_BASE)
-    arquivos_treino, arquivos_validacao, arquivos_teste = divisao()
-    treino = [preparar(tokenizador, a) for a in arquivos_treino]
-    validacao = [preparar(tokenizador, a) for a in arquivos_validacao]
-    teste = [preparar(tokenizador, a) for a in arquivos_teste]
-    contagem = {k: sum(n["contagem"][k] for n in treino + validacao + teste) for k in ("no_lugar", "achadas_perto", "fora")}
+    treino, validacao, teste = ([preparar(tokenizador, a) for a in arquivos] for arquivos in divisao())
     print(f"Notas: {len(treino)} de treino, {len(validacao)} de validação, {len(teste)} de teste (as do piloto)")
-    print(f"Anotações: {contagem['no_lugar']} no lugar marcado, {contagem['achadas_perto']} achadas perto,"
-          f" {contagem['fora']} de fora")
+    contagem = contar_anotacoes(treino + validacao + teste)
 
     comeco = time.time()
     historico = treinar_modelo(tokenizador, treino, validacao, PASTA_MODELO)
     modelo = transformers.AutoModelForTokenClassification.from_pretrained(PASTA_MODELO)
-    previstos_validacao, medidas_validacao = avaliar_notas(modelo, tokenizador, validacao)
-    previstos_teste, medidas_teste = avaliar_notas(modelo, tokenizador, teste)
-    notas_teste = []
-    for n in teste:
-        lista = lista_de_conceitos(n["texto"], previstos_teste[n["arquivo"]])
-        nota = piloto.ler_nota(os.path.join(piloto.PASTA_XML, n["arquivo"]))
-        notas_teste.append({"arquivo": n["arquivo"], "conceitos": lista,
-                            "avaliacao_conceitos": categorias.avaliar_conceitos(nota, lista)})
-    etapa_1 = categorias.resumir_conceitos(notas_teste)
+    _, medidas_validacao = avaliar_notas(modelo, tokenizador, validacao)
+    previstos, medidas_teste = avaliar_notas(modelo, tokenizador, teste)
+    notas = avaliar_listas(teste, previstos)
+    etapa_1 = categorias.resumir_conceitos(notas)
+    salvar_json({"protocolo": {"modelo_base": MODELO_BASE, "semente": SEMENTE, "epocas_maximas": EPOCAS,
+                               "paciencia": PACIENCIA, "lote": LOTE, "taxa": TAXA,
+                               "tokens_por_janela": TOKENS_POR_JANELA, "sobreposicao": SOBREPOSICAO,
+                               "rotulos": ROTULOS, "anotacoes": contagem, "torch": torch.__version__,
+                               "transformers": transformers.__version__,
+                               "notas_validacao": [n["arquivo"] for n in validacao]},
+                 "historico": historico, "minutos_de_treino": round((time.time() - comeco) / 60, 1),
+                 "validacao": medidas_validacao,
+                 "teste": {"medidas": medidas_teste, "etapa_1": etapa_1, "notas": notas}}, SAIDA_JSON)
 
-    dados = {"protocolo": {"modelo_base": MODELO_BASE, "semente": SEMENTE, "epocas_maximas": EPOCAS,
-                           "paciencia": PACIENCIA, "lote": LOTE, "taxa": TAXA, "tokens_por_janela": TOKENS_POR_JANELA,
-                           "sobreposicao": SOBREPOSICAO, "rotulos": ROTULOS, "anotacoes": contagem,
-                           "torch": torch.__version__, "transformers": transformers.__version__,
-                           "notas_validacao": [n["arquivo"] for n in validacao]},
-             "historico": historico, "minutos_de_treino": round((time.time() - comeco) / 60, 1),
-             "validacao": medidas_validacao, "teste": {"medidas": medidas_teste, "etapa_1": etapa_1,
-                                                       "notas": notas_teste}}
-    with open(SAIDA_JSON, "w", encoding="utf-8") as f:
-        json.dump(dados, f, ensure_ascii=False, indent=2)
-
-    pct = piloto.pct
     print("\n== Marcação de conceitos (trecho com a mesma posição e categoria do gabarito)")
     for nome, m in (("validação", medidas_validacao), ("teste (20 notas do piloto)", medidas_teste)):
-        print(f"   {nome:28s} precisão {pct(m['posicao_e_categoria']['precisao']).strip()},"
-              f" revocação {pct(m['posicao_e_categoria']['revocacao']).strip()},"
-              f" F1 {pct(m['posicao_e_categoria']['f1']).strip()} (só posição: F1 {pct(m['so_posicao']['f1']).strip()})")
-    print("\n== Etapa 1 nas 20 notas do piloto: lista do modelo treinado x lista do modelo de linguagem (5b)")
-    with open(SAIDA_5B, encoding="utf-8") as f:
-        llm = json.load(f)["resumo"]["com categorias"]["etapa_1"]
-    for nome, r in (("modelo treinado", etapa_1), ("modelo de linguagem", llm)):
-        print(f"   {nome:20s} {r['conceitos_listados_por_nota']:5.1f} conceitos por nota;"
-              f" {pct(r['anotados_na_lista_parcial']).strip()} dos anotados na lista"
-              f" ({pct(r['anotados_na_lista_exata']).strip()} exata); categoria certa {pct(r['categoria_certa']).strip()}")
-    print(f"   erros de categoria mais comuns do modelo treinado: {etapa_1['erros_de_categoria_mais_comuns']}")
-    print(f"\nResultados em {os.path.relpath(SAIDA_JSON, RAIZ)}; modelo em {PASTA_MODELO}")
+        print(f"   {nome:28s} {descrever_marcacao(m)}")
+    imprimir_listas(etapa_1)
+    print(f"\nResultados em {relativo(SAIDA_JSON)}; modelo em {PASTA_MODELO}")
 
 
-def ligar(host):
-    with open(SAIDA_JSON, encoding="utf-8") as f:
-        dados = json.load(f)
+def grupos_do_conceito(c):
+    """Os grupos de um conceito da lista para as regras de categoria (nenhum para as abreviaturas sem tipo)."""
+    return set() if c["categoria"] == "abreviatura" else {c["categoria"]}
+
+
+def ligar_nota(item, host):
+    """O registro das relações de uma nota, pedidas com a lista do modelo treinado. Uma falha fica no campo "erro"."""
+    nota = piloto.ler_nota(os.path.join(piloto.PASTA_XML, item["arquivo"]))
+    lista = [(c["texto"], grupos_do_conceito(c)) for c in item["conceitos"]]
+    prompt = categorias.prompt_relacoes(nota, lista)
+    comeco, registro = time.time(), {"nota": item["arquivo"]}
     try:
-        versao = piloto.chamar(f"{host}/api/version", timeout=10).get("version")
-    except (OSError, ValueError) as erro:
-        sys.exit(f"Não foi possível falar com o Ollama em {host} ({erro}). Ele está rodando?")
-    modelo = categorias.MODELO
-    # Carrega o modelo antes de medir o tempo, com o mesmo tamanho de contexto do piloto
-    piloto.chamar(f"{host}/api/generate", {"model": modelo, "prompt": "ok", "stream": False, "keep_alive": "30m",
-                                           "options": {"num_ctx": 8192, "num_predict": 1}})
-    print(f"Ollama {versao}; etapa 2 com o {modelo}, a partir das listas do modelo treinado")
+        extraidas, crua, cortada, tokens = piloto.extrair(prompt, categorias.MODELO, host)
+    except (OSError, ValueError) as erro:  # sem conexão, erro do servidor ou resposta que não é JSON
+        extraidas, crua, cortada, tokens = [], None, None, None
+        registro["erro"] = repr(erro)
+    avaliacao = piloto.avaliar(nota, extraidas, "livre")
+    registro.update(relacoes=extraidas, resposta=crua, cortada=cortada, tokens=tokens,
+                    segundos=round(time.time() - comeco, 1), avaliacao=avaliacao,
+                    regras=categorias.avaliar_regras(extraidas, avaliacao["novas"],
+                                                     {piloto.normalizar(t): g for t, g in lista}))
+    return registro
 
-    execucoes = []
-    for numero, item in enumerate(dados["teste"]["notas"], 1):
-        nota = piloto.ler_nota(os.path.join(piloto.PASTA_XML, item["arquivo"]))
-        lista = [(c["texto"], set() if c["categoria"] == "abreviatura" else {c["categoria"]}) for c in item["conceitos"]]
-        comeco, registro = time.time(), {"nota": item["arquivo"]}
-        try:
-            extraidas, crua, cortada, tokens = piloto.extrair(categorias.prompt_relacoes(nota, lista), modelo, host)
-        except (OSError, ValueError) as erro:  # sem conexão, erro do servidor ou resposta que não é JSON
-            extraidas, crua, cortada, tokens = [], None, None, None
-            registro["erro"] = repr(erro)
-        avaliacao = piloto.avaliar(nota, extraidas, "livre")
-        registro.update(relacoes=extraidas, resposta=crua, cortada=cortada, tokens=tokens,
-                        segundos=round(time.time() - comeco, 1), avaliacao=avaliacao,
-                        regras=categorias.avaliar_regras(extraidas, avaliacao["novas"],
-                                                         {piloto.normalizar(t): g for t, g in lista}))
-        execucoes.append(registro)
-        print(f"   [{numero}/{len(dados['teste']['notas'])}] {item['arquivo']}: {len(lista)} conceitos,"
-              f" {avaliacao['relacoes_extraidas']} relações, {avaliacao['relacoes_anotadas_achadas_parcial']}/"
-              f"{avaliacao['relacoes_anotadas']} anotadas achadas ({registro['segundos']} s)")
-    resumo = piloto.resumir(execucoes, "livre")
-    resumo["regras"] = categorias.resumir_regras(execucoes)
-    dados["ligar"] = {"ollama": versao, "modelo": modelo, "execucoes": execucoes, "resumo": resumo}
-    with open(SAIDA_JSON, "w", encoding="utf-8") as f:
-        json.dump(dados, f, ensure_ascii=False, indent=2)
 
+def imprimir_relacoes(formas):
+    """As medidas das relações de cada forma e quantas respeitam as regras de categoria."""
     pct = piloto.pct
-    with open(SAIDA_5B, encoding="utf-8") as f:
-        anteriores = json.load(f)["resumo"]
-    formas = {"livre (5b)": anteriores["livre"], "com categorias (5b)": anteriores["com categorias"],
-              "com o modelo treinado": resumo, "guiada com grupos (5b)": anteriores["guiada com grupos"]}
     print("\n== Relações nas 20 notas do piloto, por quem faz a lista de conceitos")
     print(f"   {'forma':24s}{'relações/nota':>14s}{'anotadas achadas':>18s}{'(exata)':>9s}{'negações':>10s}"
           f"{'novas':>8s}{'s/nota':>8s}")
@@ -412,11 +410,32 @@ def ligar(host):
               f"{pct(r['relacoes_anotadas_achadas_exata']):>9s}{pct(r['negacoes_achadas_parcial']):>10s}"
               f"{pct(r['relacoes_novas']):>8s}{r['segundos_por_nota']:8.0f}")
     print(f"\n   regras de categoria (fração das relações){''.join(f'{s:>17s}' for s in categorias.SITUACOES)}")
-    for nome in ("com categorias (5b)", "com o modelo treinado", "guiada com grupos (5b)"):
-        for grupo, r in formas[nome]["regras"].items():
-            rotulo_linha = f"{nome}, {'batem' if grupo == 'batem' else 'novas'} ({r['relacoes']})"
-            print(f"   {rotulo_linha:43s}{''.join(f'{pct(r[s]):>17s}' for s in categorias.SITUACOES)}")
-    print(f"\nResultados em {os.path.relpath(SAIDA_JSON, RAIZ)}")
+    for nome, r in formas.items():
+        for grupo, regras in r.get("regras", {}).items():
+            rotulo_linha = f"{nome}, {'batem' if grupo == 'batem' else 'novas'} ({regras['relacoes']})"
+            print(f"   {rotulo_linha:43s}{''.join(f'{pct(regras[s]):>17s}' for s in categorias.SITUACOES)}")
+
+
+def ligar(host):
+    dados, versao = ler_json(SAIDA_JSON), piloto.versao_do_ollama(host)
+    piloto.carregar_modelo(categorias.MODELO, host)
+    print(f"Ollama {versao}; etapa 2 com o {categorias.MODELO}, a partir das listas do modelo treinado")
+    itens, execucoes = dados["teste"]["notas"], []
+    for numero, item in enumerate(itens, 1):
+        registro = ligar_nota(item, host)
+        execucoes.append(registro)
+        a = registro["avaliacao"]
+        print(f"   [{numero}/{len(itens)}] {item['arquivo']}: {len(item['conceitos'])} conceitos,"
+              f" {a['relacoes_extraidas']} relações, {a['relacoes_anotadas_achadas_parcial']}/"
+              f"{a['relacoes_anotadas']} anotadas achadas ({registro['segundos']} s)")
+    resumo = {**piloto.resumir(execucoes, "livre"), "regras": categorias.resumir_regras(execucoes)}
+    dados["ligar"] = {"ollama": versao, "modelo": categorias.MODELO, "execucoes": execucoes, "resumo": resumo}
+    salvar_json(dados, SAIDA_JSON)
+
+    do_5b = ler_json(SAIDA_5B)["resumo"]
+    imprimir_relacoes({"livre (5b)": do_5b["livre"], "com categorias (5b)": do_5b["com categorias"],
+                       "com o modelo treinado": resumo, "guiada com grupos (5b)": do_5b["guiada com grupos"]})
+    print(f"\nResultados em {relativo(SAIDA_JSON)}")
 
 
 def main():

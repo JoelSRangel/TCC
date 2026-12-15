@@ -1,75 +1,39 @@
 """
-Experimento 6: TransE, ComplEx e RotatE no grafo do texto (5g).
+Experimento 6: TransE, ComplEx e RotatE no grafo extraído do texto (experimento 5g).
 
-Os experimentos 1 a 4 usaram o grafo das anotações do SemClinBr, que só tem dois tipos de relação
-(associated_with e negation_of). O experimento 5g montou outro grafo a partir do texto das 998 notas, com
-cinco tipos: trata, tem_resultado, localizado_em, nega e associado_a. Aqui os mesmos modelos são treinados e
-avaliados nesse grafo, com o mesmo código e o mesmo protocolo do experimento 1 na grade ampliada (o
-modo_completo do 01_retreino_kge.py):
-  1. divisão das triplas em treino, validação e teste (80/10/10, semente 42);
-  2. seleção da configuração de cada modelo pela validação (semente 0, até 300 épocas, parada antecipada);
-  3. avaliação final da configuração escolhida com as sementes 0 a 4, no teste filtrado, no total e por
-     tipo de relação.
-Só muda o grafo. A referência de popularidade é a do experimento 1c, calculada na divisão de cada grafo.
+Repete o protocolo do experimento 1 (grade ampliada) e a referência do 1c nos grafos completo e filtrado e, no fim,
+compara os dois com o grafo das anotações.
 
-Os dois grafos do 5g (results/experimento5g/prontas/):
-  completo  todas as ligações entre conceitos (grafo_completo.tsv)
-  filtrado  só as ligações que respeitam as regras de categoria do experimento 5b (grafo_filtrado.tsv)
+Saídas:
+    results/experimento6_<grafo>_resultados.json
+    results/experimento6_<grafo>_vetores/
+    results/experimento6_comparacao.json
 
-O MRR de grafos diferentes não se compara direto: o número de entidades e a concentração das ligações
-mudam a dificuldade. Por isso cada grafo tem as suas referências (acaso e popularidade), e a pergunta é
-quanto cada modelo fica acima delas no próprio grafo. O script também conta as triplas do teste cuja
-inversa (destino, tipo, origem) está no treino: um modelo que só aprende que a relação vale nos dois
-sentidos já acerta essas.
-
-No fim, mostra lado a lado o grafo das anotações (com os resultados já salvos dos experimentos 1, grade
-ampliada, e 1c) e os grafos do 5g.
-
-Saídas (não versionadas), para cada grafo:
-  results/experimento6_<grafo>_resultados.json   o JSON do experimento 1, mais o grafo, as inversas e a
-                                                 referência de popularidade
-  results/experimento6_<grafo>_vetores/*.npz     vetores das entidades de cada modelo e semente
-e a comparação do fim, com o grafo das anotações:
-  results/experimento6_comparacao.json           tamanho, inversas, referências e resumo de cada grafo
-
-Uso, no ambiente conda do projeto (no WSL):
-    conda activate tcc_graphs
-    python experimentos/06_embeddings_grafo_5g.py --rapido            # testa o código e estima o tempo
-    python experimentos/06_embeddings_grafo_5g.py                     # os dois grafos, depois a comparação
-    python experimentos/06_embeddings_grafo_5g.py --grafos filtrado   # um grafo só
-    python experimentos/06_embeddings_grafo_5g.py --retomar           # continua uma rodada interrompida
-    python experimentos/06_embeddings_grafo_5g.py --comparar          # só a comparação, com o que já foi salvo
+Uso (ambiente conda):
+    python experimentos/06_embeddings_grafo_5g.py
+    python experimentos/06_embeddings_grafo_5g.py --grafos filtrado    # um grafo só
+    python experimentos/06_embeddings_grafo_5g.py --retomar            # continua uma rodada interrompida
+    python experimentos/06_embeddings_grafo_5g.py --comparar           # só a comparação
+    python experimentos/06_embeddings_grafo_5g.py --rapido             # testa o código e estima o tempo
 """
 import argparse
 import collections
-import importlib.util
-import json
-import logging
 import os
-import sys
-import warnings
 
 import numpy as np
 import pykeen
 import torch
 from pykeen.triples import TriplesFactory
 
-RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from comum import RAIZ, carregar, ler_json, preparar_terminal, relativo, salvar_json
+
 PASTA_5G = os.path.join(RAIZ, "results", "experimento5g", "prontas")
 GRAFOS = {"completo": "grafo_completo.tsv", "filtrado": "grafo_filtrado.tsv"}
 GRADE = "ampliada"
 
-
-def carregar(nome, arquivo):
-    spec = importlib.util.spec_from_file_location(nome, os.path.join(RAIZ, "experimentos", arquivo))
-    modulo = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(modulo)
-    return modulo
-
-
 # Divisão, treino e avaliação: os do experimento 1; referência de popularidade: a do 1c
-retreino = carregar("retreino", "01_retreino_kge.py")
-popularidade = carregar("popularidade", "01c_referencia_popularidade.py")
+retreino = carregar("01_retreino_kge.py")
+popularidade = carregar("01c_referencia_popularidade.py")
 RESULTADOS_ANOTACOES = os.path.join(RAIZ, "results", f"{retreino.GRADES[GRADE]['prefixo']}_resultados.json")
 SAIDA_COMPARACAO = os.path.join(RAIZ, "results", "experimento6_comparacao.json")
 
@@ -105,7 +69,7 @@ def inversas_no_treino(treino, teste):
 def informacoes(nome, triplas, fabrica, treino, teste):
     """O que entra no JSON além do que o experimento 1 já guarda."""
     return {
-        "grafo": {"nome": nome, "arquivo": os.path.relpath(os.path.join(PASTA_5G, GRAFOS[nome]), RAIZ),
+        "grafo": {"nome": nome, "arquivo": relativo(os.path.join(PASTA_5G, GRAFOS[nome])),
                   "triplas": fabrica.num_triples, "entidades": fabrica.num_entities,
                   "tipos": dict(collections.Counter(triplas[:, 1].tolist()).most_common())},
         "inversas_no_treino": inversas_no_treino(treino, teste),
@@ -128,13 +92,8 @@ def rodar(nome, rapido, retomar):
     print(popularidade.linha("acaso", retreino.referencia_ao_acaso(treino.num_entities)))
     for nome_referencia, r in referencias.items():
         print(popularidade.linha(nome_referencia, r["teste"]))
-    retreino.modo_completo(GRADE, treino, validacao, teste, prefixo=prefixo(nome),
+    retreino.modo_completo(GRADE, (treino, validacao, teste), prefixo=prefixo(nome),
                            extras={**info, "referencias": referencias}, retomar=retomar)
-
-
-def ler_json(caminho):
-    with open(caminho, encoding="utf-8") as f:
-        return json.load(f)
 
 
 def colunas_da_comparacao():
@@ -170,44 +129,51 @@ def celula(valor, base=None):
     return f"{valor:.4f}" + (f" ({valor / base:.2f}x)" if base else "")
 
 
+def imprimir_linha(rotulo, valores):
+    print(f"   {rotulo:20s}" + "".join(f"{v:>18s}" for v in valores))
+
+
+def imprimir_comparacao(colunas, modelos):
+    print("\n== Comparação entre os grafos: teste filtrado; modelos com a média das sementes e, entre parênteses,"
+          " quantas vezes a popularidade")
+    grafos = list(colunas.values())
+    imprimir_linha("", list(colunas))
+    for rotulo, campo in (("triplas", "triplas"), ("entidades", "entidades"), ("tipos de relação", "tipos")):
+        imprimir_linha(rotulo, [str(c[campo]) for c in grafos])
+    imprimir_linha("inversa no treino", [f"{c['inversas']['fracao']:.1%}" for c in grafos])
+    for metrica in ("MRR", "Hits@10"):
+        popular = [c["popularidade"]["teste"][metrica] for c in grafos]
+        print(f"   {metrica}")
+        imprimir_linha("  acaso", [celula(c["acaso"][metrica]) for c in grafos])
+        imprimir_linha("  popularidade", [celula(p) for p in popular])
+        for modelo in modelos:
+            medias = [media(c["resumo"], modelo, metrica) for c in grafos]
+            imprimir_linha(f"  {modelo}", [celula(valor, p) for valor, p in zip(medias, popular)])
+
+
+def imprimir_por_tipo(nome, coluna, modelos):
+    """O MRR de cada tipo de relação num grafo."""
+    resumo = {m: coluna["resumo"][m]["teste_por_relacao"] for m in modelos if m in coluna["resumo"]}
+    print(f"\n== MRR por tipo de relação, grafo {nome} (modelos: média das sementes)")
+    print(f"   {'tipo':16s} {'triplas':>8s} {'popular.':>9s}" + "".join(f" {m:>10s}" for m in resumo))
+    por_tipo = coluna["popularidade"]["teste_por_relacao"]
+    for tipo, p in sorted(por_tipo.items(), key=lambda item: -item[1]["triplas"]):
+        mrr = [por_relacao.get(tipo, {}).get("MRR") for por_relacao in resumo.values()]
+        valores = ["—" if v is None else f"{v['media']:.4f}" for v in mrr]
+        print(f"   {tipo:16s} {p['triplas']:8d} {p['MRR']:9.4f}" + "".join(f" {v:>10s}" for v in valores))
+
+
 def comparar():
     colunas = colunas_da_comparacao()
     if not colunas:
         print("\nNenhum resultado salvo para comparar.")
         return
-    retreino.salvar_json(colunas, SAIDA_COMPARACAO)
+    salvar_json(colunas, SAIDA_COMPARACAO)
     modelos = list(dict.fromkeys(m for c in colunas.values() for m in c["resumo"]))
-
-    def linha(rotulo, valores):
-        print(f"   {rotulo:20s}" + "".join(f"{v:>18s}" for v in valores))
-
-    print("\n== Comparação entre os grafos: teste filtrado; modelos com a média das sementes e, entre parênteses,"
-          " quantas vezes a popularidade")
-    linha("", list(colunas))
-    linha("triplas", [str(c["triplas"]) for c in colunas.values()])
-    linha("entidades", [str(c["entidades"]) for c in colunas.values()])
-    linha("tipos de relação", [str(c["tipos"]) for c in colunas.values()])
-    linha("inversa no treino", [f"{c['inversas']['fracao']:.1%}" for c in colunas.values()])
-    for metrica in ("MRR", "Hits@10"):
-        print(f"   {metrica}")
-        linha("  acaso", [celula(c["acaso"][metrica]) for c in colunas.values()])
-        linha("  popularidade", [celula(c["popularidade"]["teste"][metrica]) for c in colunas.values()])
-        for modelo in modelos:
-            linha(f"  {modelo}", [celula(media(c["resumo"], modelo, metrica), c["popularidade"]["teste"][metrica])
-                                  for c in colunas.values()])
-
-    for nome, c in colunas.items():
-        modelos_aqui = [m for m in modelos if m in c["resumo"]]
-        print(f"\n== MRR por tipo de relação, grafo {nome} (modelos: média das sementes)")
-        print(f"   {'tipo':16s} {'triplas':>8s} {'popular.':>9s}" + "".join(f" {m:>10s}" for m in modelos_aqui))
-        por_tipo = c["popularidade"]["teste_por_relacao"]
-        for tipo, p in sorted(por_tipo.items(), key=lambda item: -item[1]["triplas"]):
-            valores = []
-            for m in modelos_aqui:
-                valor = c["resumo"][m]["teste_por_relacao"].get(tipo, {}).get("MRR")
-                valores.append("—" if valor is None else f"{valor['media']:.4f}")
-            print(f"   {tipo:16s} {p['triplas']:8d} {p['MRR']:9.4f}" + "".join(f" {v:>10s}" for v in valores))
-    print(f"\nComparação em {os.path.relpath(SAIDA_COMPARACAO, RAIZ)}")
+    imprimir_comparacao(colunas, modelos)
+    for nome, coluna in colunas.items():
+        imprimir_por_tipo(nome, coluna, modelos)
+    print(f"\nComparação em {relativo(SAIDA_COMPARACAO)}")
 
 
 def main():
@@ -222,10 +188,7 @@ def main():
                             help="núcleos de CPU usados pelo PyTorch (padrão: metade)")
     args = argumentos.parse_args()
 
-    sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
-    logging.getLogger("pykeen").setLevel(logging.ERROR)
-    logging.getLogger("torch_max_mem").setLevel(logging.ERROR)
-    warnings.filterwarnings("ignore", category=UserWarning)
+    preparar_terminal()
     torch.set_num_threads(args.threads)
     print(f"PyKEEN {pykeen.get_version()} | PyTorch {torch.__version__} | {args.threads} núcleos | grade {GRADE}")
 

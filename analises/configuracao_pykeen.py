@@ -1,35 +1,17 @@
 """
-Configuração que o PyKEEN de fato usou para treinar o TransE, o ComplEx e o RotatE.
+Configuração que o PyKEEN usa por padrão em TransE, ComplEx e RotatE.
 
-Os benchmarks (compare_models.py e cluster_benchmark.py) chamam pipeline()
-informando só a dimensão (64), as épocas (10), o tamanho do lote (256), a
-semente e o dispositivo (CPU). Todo o resto (função de perda, otimizador,
-taxa de aprendizado, amostragem negativa, regularização, avaliação) vem dos
-valores padrão do PyKEEN, que podem mudar entre versões.
+Roda o pipeline() da fase inicial por uma época e inspeciona os objetos criados: perda, otimizador, amostragem negativa,
+regularização, restrições e avaliação.
 
-Este script não confia na documentação: ele roda o mesmo pipeline() com os
-mesmos argumentos e inspeciona os objetos que o PyKEEN criou. Para ser
-rápido, treina 1 época em vez de 10; isso não muda nenhuma configuração.
-
-As triplas são montadas a partir dos XMLs com a mesma chave do Neo4j
-(texto normalizado + categoria), então não é preciso o Neo4j rodando. A
-divisão treino/teste pode não ser idêntica à do benchmark, porque a ordem
-das triplas vem dos XMLs e não da consulta ao Neo4j; isso também não muda
-a configuração.
-
-Precisa do PyKEEN, então roda no ambiente conda do projeto (no WSL):
-    conda activate tcc_graphs
-    python analises/07_configuracao_pykeen.py
-Leva cerca de 1 a 2 minutos.
+Uso (ambiente conda): python analises/configuracao_pykeen.py
 """
-import glob
 import inspect
 import logging
 import os
 import platform
 import sys
 import warnings
-import xml.etree.ElementTree as ET
 
 import numpy as np
 import pykeen
@@ -39,27 +21,9 @@ from pykeen.pipeline import pipeline
 from pykeen.sampling import negative_sampler_resolver
 from pykeen.triples import TriplesFactory
 
-RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PASTA_XML = sys.argv[1] if len(sys.argv) > 1 else os.path.join(RAIZ, "data", "raw")
+from corpus import triplas
+
 MODELOS = ("TransE", "ComplEx", "RotatE")
-
-
-def chave(texto, tag):
-    return " ".join((texto or "").strip().upper().split()) + "|" + str(tag)
-
-
-def ler_triplas(pasta):
-    """Triplas (origem, tipo, destino) distintas, como no grafo do Neo4j."""
-    triplas = set()
-    for arquivo in sorted(glob.glob(os.path.join(pasta, "*.xml"))):
-        raiz = ET.parse(arquivo).getroot()
-        local = {a.get("id"): chave(a.get("text"), a.get("tag")) for a in raiz.findall(".//annotation")}
-        for rel in raiz.findall(".//rel"):
-            origem = local.get(rel.get("annotation1"))
-            destino = local.get(rel.get("annotation2"))
-            if origem and destino:
-                triplas.add((origem, rel.get("reltype"), destino))
-    return np.array(sorted(triplas), dtype=str)
 
 
 def nome(obj):
@@ -76,8 +40,7 @@ def atributos_simples(obj):
     for k, v in vars(obj).items():
         if not k.startswith("_") and k != "training" and isinstance(v, (int, float, str, bool)):
             itens.append(f"{k}={v}")
-    # Alguns valores (como o peso da regularização) ficam guardados como
-    # tensores do PyTorch, fora de vars(); estes são lidos à parte.
+    # o peso da regularização e a margem são tensores, fora de vars()
     for k in ("weight", "margin"):
         v = getattr(obj, k, None)
         if isinstance(v, torch.Tensor) and v.numel() == 1:
@@ -98,9 +61,6 @@ def descrever_representacao(rotulo, rep):
 
 def descrever(resultado, treino):
     modelo = resultado.model
-    # No PyKEEN 1.11, o otimizador e o amostrador negativo não ficam guardados
-    # no laço de treinamento depois do treino; a configuração efetiva fica em
-    # resultado.configuration.
     config = resultado.configuration
     print(f"   função de perda: {nome(modelo.loss)} ({atributos_simples(modelo.loss)})")
     interacao = getattr(modelo, "interaction", None)
@@ -115,9 +75,7 @@ def descrever(resultado, treino):
         print(f"   regularização do modelo: {nome(reg_modelo)} ({atributos_simples(reg_modelo)})")
     print(f"   laço de treinamento: {config.get('training_loop')}"
           f" (argumentos extras: {config.get('training_loop_kwargs') or 'nenhum'})")
-    # O laço só cria o amostrador negativo durante o treino. Como os
-    # benchmarks não informaram nenhum, ele usa o padrão do resolvedor;
-    # aqui o padrão é criado do mesmo jeito, sobre as triplas de treino.
+    # o amostrador só existe durante o treino: aqui é criado de novo, com o padrão da biblioteca
     amostrador = negative_sampler_resolver.make(
         None, mapped_triples=treino.mapped_triples,
         num_entities=treino.num_entities, num_relations=treino.num_relations)
@@ -146,7 +104,7 @@ def main():
           f" | PyTorch {torch.__version__} | NumPy {np.__version__}")
 
     padroes = inspect.signature(pipeline).parameters
-    print("\nPadrões do pipeline() para o que os benchmarks não informaram")
+    print("\nPadrões do pipeline()")
     for parametro in ("training_loop", "negative_sampler", "optimizer", "evaluator", "stopper",
                       "filter_validation_when_testing"):
         if parametro in padroes:
@@ -154,14 +112,13 @@ def main():
     avaliador = evaluator_resolver.make(None)
     print(f"   avaliador padrão: {nome(avaliador)} (filtered={getattr(avaliador, 'filtered', '?')})")
 
-    triplas = ler_triplas(PASTA_XML)
-    fabrica = TriplesFactory.from_labeled_triples(triples=triplas)
+    fabrica = TriplesFactory.from_labeled_triples(triples=np.array(sorted(triplas()), dtype=str))
     treino, teste = fabrica.split([0.8, 0.2], random_state=42)
     print(f"\nGrafo: {fabrica.num_triples} triplas, {fabrica.num_entities} entidades,"
           f" {fabrica.num_relations} tipos de relação | treino {treino.num_triples}, teste {teste.num_triples}")
 
     for nome_modelo in MODELOS:
-        print(f"\n== {nome_modelo} (mesmos argumentos do benchmark, mas 1 época em vez de 10)")
+        print(f"\n== {nome_modelo}")
         resultado = pipeline(
             training=treino,
             testing=teste,

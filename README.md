@@ -1,72 +1,109 @@
-# Representação vetorial em grafos de conhecimento clínicos
+# Representação vetorial de grafos de conhecimento clínicos
 
-Código do TCC "Avaliação de Técnicas de Representação Vetorial em Grafos de Conhecimento Clínicos para Apoio a Sistemas Inteligentes de Saúde".
+Código do trabalho de conclusão de curso "Avaliação de Técnicas de Representação Vetorial de Grafos de Conhecimento Clínicos para Apoio a Sistemas Inteligentes de Saúde" (Engenharia de Software, Universidade de Brasília, 2026).
 
-O projeto monta grafos de conhecimento a partir do SemClinBr, um corpus de prontuários em português anotados por especialistas. Depois compara técnicas de embedding de grafos: TransE, ComplEx, RotatE e, de forma exploratória, Node2Vec. São dois grafos: o das anotações dos especialistas e o que uma LLM local (qwen3.5:27b) extraiu do texto dos prontuários.
+O trabalho compara TransE, ComplEx, RotatE e Node2Vec em dois grafos feitos com o corpus SemClinBr: o das anotações dos especialistas e o extraído do texto dos prontuários pelo BioBERTpt e por um modelo de linguagem local. Em cada uso, as técnicas são comparadas com regras simples, que não usam vetores.
 
-## Usos de TransE, RotatE e ComplEx em um grafo de conhecimento
+## Resultados
 
-A tabela lista as formas de usar essas técnicas em qualquer grafo de conhecimento e o que este projeto já testou. As regras sem embedding usadas como comparação são a popularidade (quantas ligações cada conceito tem) e os vizinhos em comum.
-
-| # | Uso | O que o modelo faz | Neste projeto |
+| Uso | Melhor técnica | Melhor regra sem vetores | O vetor compensa? |
 |---|---|---|---|
-| 1 | Completar o grafo (*link prediction*) | Dado (losartana, trata, ?), ordena os conceitos mais prováveis. É o uso para o qual as três técnicas foram criadas | Experimentos 1 e 6: no grafo das anotações, o MRR do RotatE foi 1,47 vez o da popularidade; no grafo da LLM, ficou no nível dela |
-| 2 | Julgar uma ligação nova (*triple classification*) | Dá nota a uma ligação e a aceita ou rejeita | Experimento 8: com o TransE, 58,5% de chance de uma ligação certa ter nota maior que uma errada (o acaso é 50%). Sinal fraco, mas acima das regras simples |
-| 3 | Achar erros no grafo | As ligações já existentes com nota mais baixa vão para revisão | Experimento 9: no grafo da LLM, nas ligações que o treino não usou, a melhor técnica (TransE) teve AUC de 0,588. Contar em quantos prontuários a ligação aparece deu 0,666. Nas ligações com que treinou, o modelo dá nota máxima a quase todas e não separa nada |
-| 4 | Juntar duplicatas | Vetores muito próximos podem ser o mesmo conceito ("IAM" e "infarto agudo do miocárdio") | Experimento 9: a duplicata aparece entre os 10 vetores mais parecidos em 27,0% dos casos (RotatE). Ordenar pelos vizinhos em comum dá 29,6%, e ao acaso seria 0,5% |
-| 5 | Ligar a outra base (*entity alignment*) | Liga os conceitos do grafo a uma terminologia ou a outro grafo (CID-10, SNOMED CT) | Não testado |
-| 6 | Prever a categoria | Diz pelo vetor se o conceito é doença, remédio, exame... | Experimentos 3 e 9: as categorias não formam grupos nos vetores (silhueta de −0,40 a −0,17), mas um classificador acerta o grupo de 51,2% dos conceitos com os vetores do RotatE. Com a lista dos vizinhos, sem vetores, acerta 51,3%; o piso é 19,2% |
-| 7 | Achar conceitos parecidos | Busca os vetores mais próximos | Experimentos 3b e 4: o vizinho mais próximo costuma ser um conceito com as mesmas ligações (40% no RotatE) ou ligado ao próprio conceito (55% no TransE), e não um conceito clinicamente parecido. Na busca do RAG (experimento 4b), os conceitos mais parecidos recuperaram de 4,1% a 8,4%, conforme a técnica, contra 7,0% da melhor busca sem vetores |
-| 8 | Buscar contexto para uma LLM (RAG) | Acrescenta à busca as ligações prováveis que faltam no grafo | Experimentos 4 e 4b: com as ligações prováveis do RotatE, a resposta escondida apareceu entre as 5 sugestões em 10,4% das perguntas, contra 7,0% da melhor busca sem vetores (3,5 pontos a mais; intervalo de 95% de 0,9 a 6,1). O TransE deu 8,7%, e o ComplEx, 7,1% |
-| 9 | Responder perguntas sobre o grafo | Põe pergunta e resposta no mesmo espaço de vetores (o EmbedKGQA usa ComplEx) | Não testado dessa forma |
-| 10 | Consultas de vários passos | Exemplo: "remédios que tratam doenças associadas à dispneia" | Não testado |
-| 11 | Recomendar | Sugere diagnóstico, exame ou remédio a partir do que o paciente tem | Experimento 7: com o RotatE, pelo menos uma doença anotada entre as 10 sugestões em 48,1% dos prontuários. Contar as doenças que aparecem junto nos prontuários deu 58,9% |
-| 12 | Achar remédios para outras doenças (*drug repurposing*) | Prevê "remédio trata doença" em grafos biomédicos grandes, com genes e proteínas | Fora do alcance: o grafo não tem esse conhecimento |
-| 13 | Representar pacientes | Faz a média dos vetores dos conceitos do prontuário, para achar pacientes parecidos ou prever desfecho | Não testado. O SemClinBr não tem desfecho |
-| 14 | Dar conhecimento a outro modelo | Os vetores entram em outro modelo, como um modelo de linguagem (o ERNIE fez isso com TransE) | Não testado |
-| 15 | Visualizar e agrupar | Mapa em 2D e grupos dos vetores: remédios perto de remédios, doenças perto de doenças | Experimento 3: o K-means achou grupos fracos (silhueta de no máximo 0,24), que não batem com as categorias. A figura 4 do texto (PCA do Node2Vec) é desse tipo |
-| 16 | Estudar as relações | O RotatE aprende se uma relação é simétrica, inversa de outra ou composta | Não testado |
+| Completar o grafo (MRR) | RotatE: 0,093 | Popularidade: 0,063 | Sim |
+| Buscar ligações que faltam, para o RAG | RotatE: 10,4% | Dois saltos: 7,0% | Sim |
+| Julgar ligações novas (AUC) | TransE: 0,585 | Popularidade: 0,515 | Em parte |
+| Prever a categoria | RotatE: 51,2% | Lista dos vizinhos: 51,3% | Não |
+| Identificar duplicatas | RotatE: 27,0% | Vizinhos em comum: 29,6% | Não |
+| Identificar conceitos similares | TransE: 8,4% | Dois saltos: 7,0% | Não de forma clara |
+| Apontar ligações suspeitas (AUC) | TransE: 0,588 | Apoio: 0,666 | Não |
+| Sugerir diagnósticos | RotatE: 48,1% | Coocorrência: 58,9% | Não |
+| Agrupar por categoria (Silhouette) | RotatE: −0,17 | | Não |
 
-Os números vêm dos scripts em `experimentos/`. Os resultados de cada script ficam em `results/`, fora do GitHub, porque contêm texto do corpus.
+Ligações suspeitas e diagnósticos usam o grafo extraído do texto; os outros, o das anotações.
 
-Os scripts em `analises/` recalculam os números e as tabelas citados no texto do TCC, e os de `analises/figuras/` desenham as figuras. A lista está em [`analises/README.md`](analises/README.md).
+## Organização
+
+| Caminho | Conteúdo |
+|---|---|
+| `main.py` | Monta o grafo das anotações no Neo4j e gera os vetores do Node2Vec |
+| `app_rag.py` | Interface do protótipo de RAG |
+| `src/` | Módulos usados por `main.py` e `app_rag.py` |
+| `experimentos/` | Treino e avaliação; cada script grava a sua saída em `results/` |
+| `analises/` | Recalcula os números citados na monografia |
+
+As pastas `data/` e `results/` ficam fora do repositório porque contêm texto dos prontuários.
+
+## Instalação
+
+1. Peça o corpus anotado na [página do SemClinBr](https://github.com/HAILab-PUCPR/SemClinBr) e coloque os arquivos XML em `data/raw/`.
+2. Crie o ambiente Python:
+
+   ```bash
+   conda env create -f environment.yml
+   conda activate tcc_graphs
+   ```
+
+3. Copie `.env.example` para `.env`, defina a senha do Neo4j e suba o banco:
+
+   ```bash
+   docker compose up -d
+   ```
+
+4. Para os experimentos 4, 5 e 8b e para o protótipo, instale o [Ollama](https://ollama.com) e baixe os modelos, por exemplo `ollama pull qwen3.5:27b` e `ollama pull llama3.2`.
+
+## Uso
+
+```bash
+python main.py                  # grafo no Neo4j e análise com o Node2Vec
+python -m src.graph_stats       # estatísticas do grafo
+python -m src.rag_embeddings    # vetores do protótipo de RAG
+streamlit run app_rag.py        # protótipo de RAG
+```
+
+Os experimentos e as análises rodam a partir da raiz do repositório. O início de cada script traz o comando e as saídas.
 
 ## Experimentos
 
-Cada script explica no começo do arquivo o que faz e como rodar.
+| Script | O que faz | Seções da monografia |
+|---|---|---|
+| `00_predicao_preliminar.py` | Predição de links da fase inicial, com 10 épocas | 3.5.3, 4.2.4 |
+| `00b_agrupamento_preliminar.py` | Agrupamento da fase inicial, com 10 épocas | 4.2.5 |
+| `01_retreino_kge.py` | Treino de TransE, ComplEx e RotatE com busca de configuração | 3.5.3, 4.2.4 |
+| `01b_complex.py` | ComplEx sem a regularização padrão | 4.2.4 |
+| `01c_referencia_popularidade.py` | Referência de popularidade | 3.6.3, 4.2.4 |
+| `03_agrupamento.py` | Silhouette, Davies-Bouldin e K-means | 3.6.4, 4.2.5, 4.2.6 |
+| `03b_vizinhos_estrutura.py` | Vizinho mais próximo de cada entidade | 3.6.5, 4.2.7 |
+| `04_avaliacao_rag.py` | Busca de contexto e respostas do RAG | 3.8.1, 4.4.1 |
+| `04b_busca_com_as_quatro_tecnicas.py` | A mesma busca com as quatro técnicas | 3.8.1, 4.4.1 |
+| `05_piloto_grafo_do_texto.py` | Piloto da extração de relações em 20 notas | 4.3.1 |
+| `05b_piloto_com_categorias.py` | Piloto com lista de conceitos e categorias | 3.4.1, 4.3.1 |
+| `05c_piloto_com_ner.py` | Piloto com o BioBERTpt | 3.4.1 |
+| `05d_grafo_do_texto.py` | Marcação das 998 notas e grafo com o qwen2.5:7b | 3.4.1, 4.3.2 |
+| `05d_conferir_relacoes.py` | Planilha para conferir relações à mão | |
+| `05e_modelo_de_ligacoes.py` | Classificador de relações treinado com as anotações | 4.3.1 |
+| `05f_bancada_de_extracao.py` | Comparação dos modelos de linguagem em 50 notas | 4.3.1 |
+| `05g_grafo_do_texto_27b.py` | Grafo das 998 notas com o qwen3.5:27b | 3.4.2 a 3.4.4, 4.3.2, 4.3.3 |
+| `05g_carregar_no_neo4j.py` | Carrega esse grafo no Neo4j | 3.2 |
+| `06_embeddings_grafo_5g.py` | Predição de links no grafo extraído do texto | 3.4.5, 4.3.4 |
+| `07_sugestao_de_diagnosticos.py` | Sugestão de diagnósticos | 3.8.3, 4.4.3 |
+| `08_atualizacao_do_grafo.py` | Julgamento de ligações novas | 3.8.2, 4.4.2 |
+| `08b_prontuarios_novos.py` | Dois prontuários pelo fluxo inteiro | 3.8.2, 4.4.2 |
+| `09_outros_usos_dos_vetores.py` | Categoria, duplicatas e ligações suspeitas | 3.8.4, 4.4.4 |
 
-| Script | O que faz |
-|---|---|
-| `01_retreino_kge.py` | Experimento 1: retreino de TransE, ComplEx e RotatE com um regime adequado |
-| `01b_complex.py` | Experimento 1b: por que o ComplEx não aprende neste grafo? |
-| `01c_referencia_popularidade.py` | Experimento 1c: os modelos superam uma referência de popularidade? |
-| `03_agrupamento.py` | Experimento 3: agrupamento com os vetores dos modelos retreinados |
-| `03b_vizinhos_estrutura.py` | Experimento 3b: o que a entidade e seu vizinho mais próximo têm em comum no grafo? |
-| `04_avaliacao_rag.py` | Experimento 4: o grafo e os vetores ajudam o modelo de linguagem a responder? |
-| `04b_busca_com_as_quatro_tecnicas.py` | Experimento 4b: a busca do experimento 4, com as quatro técnicas |
-| `05_piloto_grafo_do_texto.py` | Experimento 5 (piloto): montar o grafo a partir do texto das notas |
-| `05b_piloto_com_categorias.py` | Experimento 5b (piloto): a versão com categorias |
-| `05c_piloto_com_ner.py` | Experimento 5c (piloto): um modelo treinado para marcar os conceitos |
-| `05d_grafo_do_texto.py` | Experimento 5d: o grafo do texto das 998 notas |
-| `05d_conferir_relacoes.py` | Experimento 5d: conferência à mão de uma amostra das relações do grafo do texto |
-| `05e_modelo_de_ligacoes.py` | Experimento 5e (teste pequeno): um modelo treinado com as anotações decide quais conceitos se ligam |
-| `05f_bancada_de_extracao.py` | Experimento 5f: bancada de testes da extração das relações |
-| `05g_grafo_do_texto_27b.py` | Experimento 5g: o grafo do texto das 998 notas, ligado pelo qwen3.5:27b |
-| `05g_carregar_no_neo4j.py` | Carrega no Neo4j o grafo do experimento 5g, para ver e consultar pelo Neo4j Browser |
-| `06_embeddings_grafo_5g.py` | Experimento 6: TransE, ComplEx e RotatE no grafo do texto (5g) |
-| `07_sugestao_de_diagnosticos.py` | Experimento 7: sugerir diagnósticos para uma nota nova |
-| `08_atualizacao_do_grafo.py` | Experimento 8: atualizar o grafo com prontuários novos |
-| `08b_prontuarios_novos.py` | Experimento 8b: prontuários novos pelo fluxo inteiro (passo 10 do experimento 8) |
-| `09_outros_usos_dos_vetores.py` | Experimento 9: outros usos dos vetores (prever a categoria, achar duplicatas e apontar ligações suspeitas) |
+`comum.py` reúne as funções usadas por mais de um experimento.
 
-## Scripts da raiz (TCC 1)
+## Análises
 
-| Script | O que faz |
-|---|---|
-| `main.py` | Monta o grafo unificado no Neo4j a partir dos XMLs do SemClinBr (um nó por conceito: texto + categoria) |
-| `graph_stats.py` | Estatísticas estruturais do grafo no Neo4j |
-| `compare_models.py` | Predição de links do TCC 1: TransE, ComplEx e RotatE com várias sementes |
-| `cluster_benchmark.py` | Agrupamento do TCC 1: Silhouette e Davies-Bouldin por categoria e K-means |
-| `treinar_embeddings_rag.py`, `rag_retriever.py`, `rag_llm.py`, `app_rag.py` | Protótipo de RAG do TCC 1: vetores do RotatE, busca no grafo e resposta por uma LLM local (Ollama) |
+Mostram, ao lado de cada valor calculado, o número que está na monografia.
 
-A preparação do ambiente (WSL, Docker com Neo4j e ambiente conda) está em `SETUP_WINDOWS.md`.
+| Script | O que confere | Seções da monografia |
+|---|---|---|
+| `relacoes.py` | Tipos, direção e cardinalidade das relações do corpus | 2.1, 2.6, 3.1, 4.5 |
+| `categorias.py` | Os 88 tipos semânticos, as 85 categorias e os 10 grupos | 3.4.1, 3.6.4, 4.2.2, 4.2.5 |
+| `estrutura_do_grafo.py` | Estrutura do grafo por menção e unificado | 4.1 |
+| `configuracao_pykeen.py` | Configuração padrão dos modelos no PyKEEN | 3.5.3 |
+| `resultados_preliminares.py` | Resultados da fase inicial | 4.2.4, 4.2.5, 4.2.7 |
+| `tabelas_do_texto.py` | Tabelas do capítulo de resultados, a partir de `results/` | 4.2 a 4.4 |
+| `transe_primeiro_lugar.py` | Por que o Hits@1 do TransE é zero | 4.2.4 |
+| `espaco_vetorial.py` | Figura dos vetores de cada modelo em duas dimensões | |
+
+`corpus.py` reúne a leitura das anotações usada pelas outras análises.
