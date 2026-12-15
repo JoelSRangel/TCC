@@ -1,9 +1,9 @@
 """
 Experimento 5d: o grafo do texto das 998 notas, com o BioBERTpt e o qwen2.5:7b.
 
-As notas são divididas em 5 partes, e cada uma é marcada por um BioBERTpt treinado nas outras quatro. O modelo de linguagem
-liga os conceitos marcados. Saem dois grafos: completo (todas as relações) e filtrado (só as que respeitam as regras de
-categoria do experimento 5b; as de direção trocada são invertidas).
+As notas são divididas em 5 partes, e cada uma é marcada por um BioBERTpt treinado nas outras quatro. O modelo de
+linguagem liga os conceitos marcados. Saem dois grafos: completo (todas as relações) e filtrado (só as que respeitam as
+regras de categoria do experimento 5b; as de direção trocada são invertidas).
 
 Saídas:
     results/experimento5d/            conceitos e relações por nota, grafos (.tsv: origem, tipo, destino) e entidades
@@ -19,7 +19,6 @@ import argparse
 import collections
 import glob
 import html
-import importlib.util
 import json
 import os
 import random
@@ -29,7 +28,8 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 
-RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from comum import RAIZ, carregar, ler_json, ler_jsonl, relativo
+
 PASTA = os.path.join(RAIZ, "results", "experimento5d")
 SAIDA_RELACOES = os.path.join(PASTA, "relacoes.jsonl")
 SAIDA_JSON = os.path.join(RAIZ, "results", "experimento5d_resultados.json")
@@ -38,17 +38,10 @@ PARTES = 5
 SEM_CATEGORIA = "sem_categoria"
 # Com listas longas o modelo acha menos relações: acima deste limite, a nota vai em pedaços de frases inteiras
 CONCEITOS_POR_PEDIDO = 40
-
-
-def carregar(nome, arquivo):
-    spec = importlib.util.spec_from_file_location(nome, os.path.join(RAIZ, "experimentos", arquivo))
-    modulo = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(modulo)
-    return modulo
-
+PRINCIPAIS = ("sem o piloto", "piloto")  # os grupos de notas das tabelas impressas
 
 # Treino, etapa 2 e medidas: os mesmos do experimento 5c (e, por ele, do 5b e do 5)
-ner = carregar("ner", "05c_piloto_com_ner.py")
+ner = carregar("05c_piloto_com_ner.py")
 categorias = ner.categorias
 piloto = ner.piloto
 
@@ -97,8 +90,36 @@ def conceitos_da_nota(item):
     return texto, spans, ner.lista_de_conceitos(texto, spans)
 
 
-def treinar():
+def treinar_parte(k, divisao, notas, tokenizador):
+    """Treina o modelo com as outras partes e marca os conceitos da parte k."""
     import torch
+    import transformers
+
+    resto = sorted(a for j, parte in enumerate(divisao, 1) if j != k for a in parte)
+    arquivos_validacao = random.Random(ner.SEMENTE).sample(resto, round(ner.FRACAO_VALIDACAO * len(resto)))
+    validacao = [notas[a] for a in sorted(arquivos_validacao)]
+    treino = [notas[a] for a in resto if a not in arquivos_validacao]
+    marcadas = [notas[a] for a in divisao[k - 1]]
+    print(f"\n== Parte {k}: {len(treino)} notas de treino, {len(validacao)} de validação, {len(marcadas)} marcadas")
+    comeco, pasta = time.time(), os.path.join(PASTA_MODELOS, f"experimento5d_parte{k}")
+    historico = ner.treinar_modelo(tokenizador, treino, validacao, pasta)
+    modelo = transformers.AutoModelForTokenClassification.from_pretrained(pasta)
+    _, medidas_validacao = ner.avaliar_notas(modelo, tokenizador, validacao)
+    previstos, medidas_marcadas = ner.avaliar_notas(modelo, tokenizador, marcadas)
+    return {"parte": k,
+            "protocolo": {"modelo_base": ner.MODELO_BASE, "semente": ner.SEMENTE, "epocas_maximas": ner.EPOCAS,
+                          "paciencia": ner.PACIENCIA, "lote": ner.LOTE, "taxa": ner.TAXA,
+                          "tokens_por_janela": ner.TOKENS_POR_JANELA, "sobreposicao": ner.SOBREPOSICAO,
+                          "torch": torch.__version__, "transformers": transformers.__version__},
+            "notas_treino": [n["arquivo"] for n in treino], "notas_validacao": [n["arquivo"] for n in validacao],
+            "historico": historico, "minutos": round((time.time() - comeco) / 60, 1),
+            "validacao": medidas_validacao, "marcadas": medidas_marcadas,
+            "notas": [{"arquivo": n["arquivo"], "spans": previstos[n["arquivo"]],
+                       "conceitos": ner.lista_de_conceitos(n["texto"], previstos[n["arquivo"]])}
+                      for n in marcadas]}
+
+
+def treinar():
     import transformers
 
     transformers.logging.set_verbosity_error()
@@ -106,63 +127,22 @@ def treinar():
     os.makedirs(PASTA, exist_ok=True)
     divisao = partes()
     notas = {a: ner.preparar(tokenizador, a) for parte in divisao for a in parte}
-    contagem = {k: sum(n["contagem"][k] for n in notas.values()) for k in ("no_lugar", "achadas_perto", "fora")}
     print(f"{len(notas)} notas em {PARTES} partes de {', '.join(str(len(p)) for p in divisao)}")
-    print(f"Anotações: {contagem['no_lugar']} no lugar marcado, {contagem['achadas_perto']} achadas perto,"
-          f" {contagem['fora']} de fora")
-
-    for k, arquivos_marcados in enumerate(divisao, 1):
+    ner.contar_anotacoes(notas.values())
+    for k in range(1, len(divisao) + 1):
         if os.path.exists(arquivo_conceitos(k)):
             print(f"\n== Parte {k}: já treinada")
             continue
-        resto = sorted(a for j, parte in enumerate(divisao, 1) if j != k for a in parte)
-        arquivos_validacao = random.Random(ner.SEMENTE).sample(resto, round(ner.FRACAO_VALIDACAO * len(resto)))
-        validacao = [notas[a] for a in sorted(arquivos_validacao)]
-        treino = [notas[a] for a in resto if a not in arquivos_validacao]
-        marcadas = [notas[a] for a in arquivos_marcados]
-        print(f"\n== Parte {k}: {len(treino)} notas de treino, {len(validacao)} de validação, {len(marcadas)} marcadas")
-        comeco, pasta = time.time(), os.path.join(PASTA_MODELOS, f"experimento5d_parte{k}")
-        historico = ner.treinar_modelo(tokenizador, treino, validacao, pasta)
-        modelo = transformers.AutoModelForTokenClassification.from_pretrained(pasta)
-        _, medidas_validacao = ner.avaliar_notas(modelo, tokenizador, validacao)
-        previstos, medidas_marcadas = ner.avaliar_notas(modelo, tokenizador, marcadas)
-        dados = {"parte": k,
-                 "protocolo": {"modelo_base": ner.MODELO_BASE, "semente": ner.SEMENTE, "epocas_maximas": ner.EPOCAS,
-                               "paciencia": ner.PACIENCIA, "lote": ner.LOTE, "taxa": ner.TAXA,
-                               "tokens_por_janela": ner.TOKENS_POR_JANELA, "sobreposicao": ner.SOBREPOSICAO,
-                               "torch": torch.__version__, "transformers": transformers.__version__},
-                 "notas_treino": [n["arquivo"] for n in treino], "notas_validacao": [n["arquivo"] for n in validacao],
-                 "historico": historico, "minutos": round((time.time() - comeco) / 60, 1),
-                 "validacao": medidas_validacao, "marcadas": medidas_marcadas,
-                 "notas": [{"arquivo": n["arquivo"], "spans": previstos[n["arquivo"]],
-                            "conceitos": ner.lista_de_conceitos(n["texto"], previstos[n["arquivo"]])}
-                           for n in marcadas]}
+        dados = treinar_parte(k, divisao, notas, tokenizador)
         salvar(dados, arquivo_conceitos(k))
-        pct = piloto.pct
-        for nome, m in (("validação", medidas_validacao), (f"parte {k} (marcada)", medidas_marcadas)):
-            print(f"   {nome:20s} precisão {pct(m['posicao_e_categoria']['precisao']).strip()},"
-                  f" revocação {pct(m['posicao_e_categoria']['revocacao']).strip()},"
-                  f" F1 {pct(m['posicao_e_categoria']['f1']).strip()}"
-                  f" (só posição: F1 {pct(m['so_posicao']['f1']).strip()})")
-        print(f"   {dados['minutos']} min; conceitos em {os.path.relpath(arquivo_conceitos(k), RAIZ)}")
-
-
-def todos_os_registros():
-    """Os registros das notas ligadas, na ordem em que foram gravados; uma linha cortada é ignorada."""
-    registros = []
-    if os.path.exists(SAIDA_RELACOES):
-        with open(SAIDA_RELACOES, encoding="utf-8") as f:
-            for linha in f:
-                try:
-                    registros.append(json.loads(linha))
-                except json.JSONDecodeError:
-                    continue
-    return registros
+        for nome, m in (("validação", dados["validacao"]), (f"parte {k} (marcada)", dados["marcadas"])):
+            print(f"   {nome:20s} {ner.descrever_marcacao(m)}")
+        print(f"   {dados['minutos']} min; conceitos em {relativo(arquivo_conceitos(k))}")
 
 
 def registros_de_relacoes():
     """O último registro de cada nota já ligada."""
-    return {r["nota"]: r for r in todos_os_registros()}
+    return {r["nota"]: r for r in ler_jsonl(SAIDA_RELACOES)}
 
 
 def em_dia(registro, item):
@@ -175,65 +155,73 @@ def em_dia(registro, item):
     return len(pedacos(texto, mencoes_da_lista(texto, spans, conceitos))) == 1
 
 
-def ligar(host):
+def esperar_parte(k):
+    """As notas marcadas da parte k; espera o treino dela terminar, se for preciso."""
+    if not os.path.exists(arquivo_conceitos(k)):
+        print(f"\n   esperando o treino da parte {k}...")
+        while not os.path.exists(arquivo_conceitos(k)):
+            time.sleep(60)
+    return ler_json(arquivo_conceitos(k))["notas"]
+
+
+def juntar_respostas(respostas):
+    """Os campos do registro de uma nota pedida em pedaços, sem repetir as relações que mais de um pedaço deu.
+    respostas: o que extrair devolveu em cada pedido."""
+    relacoes = {}
+    for novas, _, _, _ in respostas:
+        for r in novas:
+            relacoes.setdefault(piloto.chave_da_relacao(r), r)
+    return {"relacoes": list(relacoes.values()), "respostas": [crua for _, crua, _, _ in respostas],
+            "cortada": any(cortada for _, _, cortada, _ in respostas),
+            "tokens": sum(tokens or 0 for _, _, _, tokens in respostas)}
+
+
+def ligar_nota(item, k, host):
+    """O registro das relações de uma nota marcada da parte k. Uma falha fica no campo "erro"."""
+    nota = piloto.ler_nota(os.path.join(piloto.PASTA_XML, item["arquivo"]))
+    prompts, conceitos = pedidos(item, nota)
+    registro = {"nota": item["arquivo"], "parte": k, "conceitos": conceitos, "pedidos": len(prompts)}
+    comeco, respostas = time.time(), []
     try:
-        versao = piloto.chamar(f"{host}/api/version", timeout=10).get("version")
-    except (OSError, ValueError) as erro:
-        sys.exit(f"Não foi possível falar com o Ollama em {host} ({erro}). Ele está rodando?")
-    modelo, registros = categorias.MODELO, registros_de_relacoes()
-    print(f"Ollama {versao}; etapa 2 com o {modelo}; {sum(not r.get('erro') for r in registros.values())} notas"
-          f" já ligadas antes")
+        for prompt in prompts:
+            respostas.append(piloto.extrair(prompt, categorias.MODELO, host))
+        registro.update(juntar_respostas(respostas))
+    except (OSError, ValueError) as erro:  # sem conexão, erro do servidor ou resposta que não é JSON
+        registro.update(juntar_respostas(respostas))
+        registro.update(relacoes=[], cortada=None, tokens=None, erro=repr(erro))
+    avaliacao = piloto.avaliar(nota, registro["relacoes"], "livre")
+    grupos = {piloto.normalizar(c["texto"]): ner.grupos_do_conceito(c) for c in conceitos}
+    registro.update(segundos=round(time.time() - comeco, 1), avaliacao=avaliacao,
+                    regras=categorias.avaliar_regras(registro["relacoes"], avaliacao["novas"], grupos))
+    return registro
+
+
+def descrever_registro(r):
+    a = r["avaliacao"]
+    return (f"{r['nota']}: {len(r['conceitos'])} conceitos"
+            + (f" em {r['pedidos']} pedaços" if r["pedidos"] > 1 else "")
+            + f", {a['relacoes_extraidas']} relações, {a['relacoes_anotadas_achadas_parcial']}/"
+              f"{a['relacoes_anotadas']} anotadas achadas ({r['segundos']} s)"
+            + (f" ERRO: {r['erro']}" if r.get("erro") else ""))
+
+
+def ligar(host):
+    versao, registros = piloto.versao_do_ollama(host), registros_de_relacoes()
+    feitas = sum(not r.get("erro") for r in registros.values())
+    print(f"Ollama {versao}; etapa 2 com o {categorias.MODELO}; {feitas} notas já ligadas antes")
     for k in range(1, PARTES + 1):
-        if not os.path.exists(arquivo_conceitos(k)):
-            print(f"\n   esperando o treino da parte {k}...")
-            while not os.path.exists(arquivo_conceitos(k)):
-                time.sleep(60)
-        with open(arquivo_conceitos(k), encoding="utf-8") as f:
-            parte = json.load(f)
-        pendentes = [item for item in parte["notas"]
+        itens = esperar_parte(k)
+        pendentes = [item for item in itens
                      if item["arquivo"] not in registros or not em_dia(registros[item["arquivo"]], item)]
-        print(f"\n== Parte {k}: {len(pendentes)} de {len(parte['notas'])} notas para ligar")
-        if not pendentes:
-            continue
-        # Carrega o modelo antes de medir o tempo, com o mesmo tamanho de contexto do piloto
-        piloto.chamar(f"{host}/api/generate", {"model": modelo, "prompt": "ok", "stream": False, "keep_alive": "30m",
-                                               "options": {"num_ctx": 8192, "num_predict": 1}})
+        print(f"\n== Parte {k}: {len(pendentes)} de {len(itens)} notas para ligar")
+        if pendentes:
+            piloto.carregar_modelo(categorias.MODELO, host)
         for numero, item in enumerate(pendentes, 1):
-            nota = piloto.ler_nota(os.path.join(piloto.PASTA_XML, item["arquivo"]))
-            prompts, conceitos = pedidos(item, nota)
-            comeco, registro = time.time(), {"nota": item["arquivo"], "parte": k, "conceitos": conceitos}
-            extraidas, vistas, respostas, cortada, tokens = [], set(), [], False, 0
-            try:
-                for prompt in prompts:
-                    novas, crua, cortada_aqui, tokens_aqui = piloto.extrair(prompt, modelo, host)
-                    respostas.append(crua)
-                    cortada, tokens = cortada or cortada_aqui, tokens + (tokens_aqui or 0)
-                    for r in novas:  # sem repetir as relações que outro pedaço da mesma nota já deu
-                        chave = (piloto.normalizar(r["origem"]), r["relacao"], piloto.normalizar(r["destino"]))
-                        if chave not in vistas:
-                            vistas.add(chave)
-                            extraidas.append(r)
-            except (OSError, ValueError) as erro:  # sem conexão, erro do servidor ou resposta que não é JSON
-                extraidas, cortada, tokens = [], None, None
-                registro["erro"] = repr(erro)
-            avaliacao = piloto.avaliar(nota, extraidas, "livre")
-            grupos = {piloto.normalizar(c["texto"]): grupos_do_conceito(c) for c in conceitos}
-            registro.update(pedidos=len(prompts), relacoes=extraidas, respostas=respostas, cortada=cortada, tokens=tokens,
-                            segundos=round(time.time() - comeco, 1), avaliacao=avaliacao,
-                            regras=categorias.avaliar_regras(extraidas, avaliacao["novas"], grupos))
+            registro = ligar_nota(item, k, host)
             with open(SAIDA_RELACOES, "a", encoding="utf-8") as f:
                 f.write(json.dumps(registro, ensure_ascii=False) + "\n")
-            print(f"   [{numero}/{len(pendentes)}] {item['arquivo']}: {len(conceitos)} conceitos"
-                  + (f" em {len(prompts)} pedaços" if len(prompts) > 1 else "")
-                  + f", {avaliacao['relacoes_extraidas']} relações, {avaliacao['relacoes_anotadas_achadas_parcial']}/"
-                  f"{avaliacao['relacoes_anotadas']} anotadas achadas ({registro['segundos']} s)"
-                  + (f" ERRO: {registro['erro']}" if registro.get("erro") else ""))
-    print(f"\nRelações em {os.path.relpath(SAIDA_RELACOES, RAIZ)}")
-
-
-def grupos_do_conceito(c):
-    """Os grupos de um conceito da lista para as regras de categoria (nenhum para as abreviaturas sem tipo)."""
-    return set() if c["categoria"] == "abreviatura" else {c["categoria"]}
+            print(f"   [{numero}/{len(pendentes)}] {descrever_registro(registro)}")
+    print(f"\nRelações em {relativo(SAIDA_RELACOES)}")
 
 
 def pedacos(texto, mencoes):
@@ -270,18 +258,23 @@ def mencoes_da_lista(texto, spans, conceitos):
 
 
 def pedidos(item, nota):
-    """Os pedidos para uma nota e a lista de conceitos dela: a nota inteira, se a lista couber em um pedido, ou um pedido
-    por pedaço de frases inteiras."""
+    """Os pedidos para uma nota e a lista de conceitos dela: a nota inteira, se a lista couber em um pedido, ou um
+    pedido por pedaço de frases inteiras."""
     texto, spans, conceitos = conceitos_da_nota(item)
+    lista = [(c["texto"], ner.grupos_do_conceito(c)) for c in conceitos]
     if len(conceitos) <= CONCEITOS_POR_PEDIDO:
-        return [categorias.prompt_relacoes(nota, [(c["texto"], grupos_do_conceito(c)) for c in conceitos])], conceitos
-    mencoes = mencoes_da_lista(texto, spans, conceitos)
-    prompts = []
+        return [categorias.prompt_relacoes(nota, lista)], conceitos
+    mencoes, prompts = mencoes_da_lista(texto, spans, conceitos), []
     for a, b in pedacos(texto, mencoes):
         no_pedaco = sorted({c for p, c in mencoes if a <= p < b})
-        lista = [(conceitos[i]["texto"], grupos_do_conceito(conceitos[i])) for i in no_pedaco]
-        prompts.append(categorias.prompt_relacoes({"texto": texto[a:b].replace("\r\n", "\n").strip()}, lista))
+        pedaco = {"texto": texto[a:b].replace("\r\n", "\n").strip()}
+        prompts.append(categorias.prompt_relacoes(pedaco, [lista[i] for i in no_pedaco]))
     return prompts, conceitos
+
+
+def categoria_da(chave):
+    """A categoria na chave de uma entidade (texto|categoria)."""
+    return chave.rsplit("|", 1)[1]
 
 
 def ponta(texto, conceitos):
@@ -300,7 +293,7 @@ def triplas_da_nota(relacoes, conceitos):
     for r in relacoes:
         origem, destino = ponta(r["origem"], conceitos), ponta(r["destino"], conceitos)
         for chave, texto in ((origem, r["origem"]), (destino, r["destino"])):
-            if chave.endswith(f"|{SEM_CATEGORIA}"):
+            if categoria_da(chave) == SEM_CATEGORIA:
                 soltas[chave] = texto
         if origem == destino:
             continue
@@ -388,175 +381,203 @@ def resumir_etapa_2(execucoes):
             "pedidos_no_limite": piloto.fracao(respostas_no_limite(respostas), len(respostas))}
 
 
-def montar():
-    partes_lidas = []
-    for k in range(1, PARTES + 1):
-        if os.path.exists(arquivo_conceitos(k)):
-            with open(arquivo_conceitos(k), encoding="utf-8") as f:
-                partes_lidas.append(json.load(f))
-    if not partes_lidas:
-        sys.exit("Nenhuma parte treinada ainda: rode antes a parte treinar.")
-    marcadas = {n["arquivo"]: n for p in partes_lidas for n in p["notas"]}
-    registros = registros_de_relacoes()
-    ligadas_sem_erro = {a: r for a, r in registros.items() if a in marcadas and em_dia(r, marcadas[a])}
-    do_piloto = {os.path.basename(a) for a in ner.divisao()[2]}
-    if len(marcadas) < sum(len(p) for p in partes()) or len(ligadas_sem_erro) < len(marcadas):
-        print(f"Atenção: resultado parcial. {len(marcadas)} notas marcadas, {len(ligadas_sem_erro)} ligadas sem erro")
+class NotasMarcadas:
+    """As notas das partes prontas: os trechos marcados, o gabarito e a lista de conceitos de cada uma."""
 
-    # Medidas por nota: a marcação de conceitos x anotações (com os trechos do modelo e com os ajustados às
-    # palavras), a lista que vai para o modelo de linguagem (etapa 1) e as relações (etapa 2)
-    brutos, ajustados, gabarito, listas, avaliacoes_listas = {}, {}, {}, {}, {}
-    for arquivo, n in marcadas.items():
-        caminho = os.path.join(piloto.PASTA_XML, arquivo)
-        texto, ajustados[arquivo], listas[arquivo] = conceitos_da_nota(n)
-        brutos[arquivo] = [tuple(s) for s in n["spans"]]
-        gabarito[arquivo] = ner.anotacoes_no_texto(caminho, texto)[0]
-        avaliacoes_listas[arquivo] = {"avaliacao_conceitos": categorias.avaliar_conceitos(piloto.ler_nota(caminho),
-                                                                                         listas[arquivo])}
-    sem_o_piloto = sorted(set(marcadas) - do_piloto)
-    grupos_de_notas = {"sem o piloto": sem_o_piloto, "piloto": sorted(set(marcadas) & do_piloto),
-                       "sem o piloto, inteiras": [a for a in sem_o_piloto if len(listas[a]) <= CONCEITOS_POR_PEDIDO],
-                       "sem o piloto, em pedaços": [a for a in sem_o_piloto if len(listas[a]) > CONCEITOS_POR_PEDIDO]}
-    grupos_de_notas.update({f"parte {p['parte']}": sorted(n["arquivo"] for n in p["notas"]) for p in partes_lidas})
-    marcacao, etapa_1, etapa_2 = {}, {}, {}
-    for nome, notas in grupos_de_notas.items():
-        marcacao[nome] = {forma: ner.medidas({a: previstos[a] for a in notas}, {a: gabarito[a] for a in notas})
-                          for forma, previstos in (("trechos do modelo", brutos), ("ajustados às palavras", ajustados))}
-        etapa_1[nome] = {"notas": len(notas), **categorias.resumir_conceitos([avaliacoes_listas[a] for a in notas])}
-        etapa_2[nome] = resumir_etapa_2([ligadas_sem_erro[a] for a in notas if a in ligadas_sem_erro])
-    # As notas ligadas inteiras quando o limite de conceitos por pedido era maior e de novo em pedaços, com a
-    # mesma lista: as duas formas nas mesmas notas
-    antes = {r["nota"]: r for r in todos_os_registros()
-             if r["nota"] in marcadas and not r.get("erro") and not em_dia(r, marcadas[r["nota"]])}
-    religadas = [a for a in sem_o_piloto if a in antes and a in ligadas_sem_erro]
-    if religadas:
-        etapa_2["mesmas notas, inteiras"] = resumir_etapa_2([antes[a] for a in religadas])
-        etapa_2["mesmas notas, em pedaços"] = resumir_etapa_2([ligadas_sem_erro[a] for a in religadas])
+    def __init__(self, partes_lidas):
+        self.itens = {n["arquivo"]: n for p in partes_lidas for n in p["notas"]}
+        self.brutos, self.ajustados, self.gabarito, self.listas, self.avaliacoes = {}, {}, {}, {}, {}
+        for arquivo, n in self.itens.items():
+            caminho = os.path.join(piloto.PASTA_XML, arquivo)
+            texto, self.ajustados[arquivo], self.listas[arquivo] = conceitos_da_nota(n)
+            self.brutos[arquivo] = [tuple(s) for s in n["spans"]]
+            self.gabarito[arquivo] = ner.anotacoes_no_texto(caminho, texto)[0]
+            self.avaliacoes[arquivo] = {"avaliacao_conceitos": categorias.avaliar_conceitos(
+                piloto.ler_nota(caminho), self.listas[arquivo])}
 
-    # O grafo: as triplas de cada nota, juntas, e as entidades com o texto mais comum e as notas em que aparecem
-    completo, filtrado = collections.defaultdict(set), collections.defaultdict(set)
-    formas, notas_da_entidade = collections.defaultdict(collections.Counter), collections.defaultdict(set)
-    for arquivo in sorted(marcadas):
-        conceitos = {piloto.normalizar(c["texto"]): c["categoria"] for c in listas[arquivo]}
-        for c in listas[arquivo]:
-            chave = f"{piloto.normalizar(c['texto'])}|{c['categoria']}"
-            formas[chave][c["texto"]] += 1
-            notas_da_entidade[chave].add(arquivo)
-        if arquivo not in ligadas_sem_erro:
-            continue
-        triplas_c, triplas_f, soltas = triplas_da_nota(ligadas_sem_erro[arquivo]["relacoes"], conceitos)
-        for t in triplas_c:
-            completo[t].add(arquivo)
-        for t in triplas_f:
-            filtrado[t].add(arquivo)
+    def medir_marcacao(self, notas):
+        """A marcação contra as anotações, com os trechos do modelo e com os ajustados às palavras."""
+        gabarito = {a: self.gabarito[a] for a in notas}
+        return {forma: ner.medidas({a: previstos[a] for a in notas}, gabarito)
+                for forma, previstos in (("trechos do modelo", self.brutos), ("ajustados às palavras", self.ajustados))}
+
+
+def agrupar_notas(marcadas, do_piloto, partes_lidas):
+    """Os grupos de notas em que as medidas são dadas."""
+    sem_o_piloto = sorted(set(marcadas.itens) - do_piloto)
+    tamanho = {a: len(marcadas.listas[a]) for a in sem_o_piloto}
+    return {"sem o piloto": sem_o_piloto, "piloto": sorted(set(marcadas.itens) & do_piloto),
+            "sem o piloto, inteiras": [a for a in sem_o_piloto if tamanho[a] <= CONCEITOS_POR_PEDIDO],
+            "sem o piloto, em pedaços": [a for a in sem_o_piloto if tamanho[a] > CONCEITOS_POR_PEDIDO],
+            **{f"parte {p['parte']}": sorted(n["arquivo"] for n in p["notas"]) for p in partes_lidas}}
+
+
+def comparar_religadas(marcadas, ligadas, sem_o_piloto):
+    """As notas ligadas inteiras, quando o limite de conceitos por pedido era maior, e de novo em pedaços: as notas e as
+    medidas das duas formas."""
+    antes = {r["nota"]: r for r in ler_jsonl(SAIDA_RELACOES)
+             if r["nota"] in marcadas.itens and not r.get("erro") and not em_dia(r, marcadas.itens[r["nota"]])}
+    religadas = [a for a in sem_o_piloto if a in antes and a in ligadas]
+    if not religadas:
+        return [], {}
+    return religadas, {"mesmas notas, inteiras": resumir_etapa_2([antes[a] for a in religadas]),
+                       "mesmas notas, em pedaços": resumir_etapa_2([ligadas[a] for a in religadas])}
+
+
+class GrafoDoTexto:
+    """As triplas das notas ligadas e as entidades, com o texto mais comum e as notas em que aparecem.
+    listas: {nota: conceitos}; ligadas: {nota: registro das relações}; fora: categorias que não entram no grafo."""
+
+    def __init__(self, listas, ligadas, fora=frozenset()):
+        self.completo, self.filtrado = collections.defaultdict(set), collections.defaultdict(set)
+        self.formas = collections.defaultdict(collections.Counter)
+        self.notas_da_entidade = collections.defaultdict(set)
+        self.fora = fora
+        for arquivo, lista in sorted(listas.items()):
+            for c in lista:
+                if c["categoria"] not in fora:
+                    self.contar_entidade(f"{piloto.normalizar(c['texto'])}|{c['categoria']}", c["texto"], arquivo)
+            if arquivo in ligadas:
+                self.juntar_triplas(arquivo, ligadas[arquivo]["relacoes"], lista)
+        self.vizinhos = {"completo": vizinhos_de(self.completo), "filtrado": vizinhos_de(self.filtrado)}
+
+    def contar_entidade(self, chave, texto, arquivo):
+        self.formas[chave][texto] += 1
+        self.notas_da_entidade[chave].add(arquivo)
+
+    def juntar_triplas(self, arquivo, relacoes, lista):
+        conceitos = {piloto.normalizar(c["texto"]): c["categoria"] for c in lista}
+        completo, filtrado, soltas = triplas_da_nota(relacoes, conceitos)
+        for triplas, da_nota in ((self.completo, completo), (self.filtrado, filtrado)):
+            for t in da_nota:
+                if not {categoria_da(t[0]), categoria_da(t[2])} & self.fora:
+                    triplas[t].add(arquivo)
         for chave, texto in soltas.items():
-            formas[chave][texto] += 1
-            notas_da_entidade[chave].add(arquivo)
-    os.makedirs(PASTA, exist_ok=True)
-    for nome, triplas in (("completo", completo), ("filtrado", filtrado)):
-        with open(os.path.join(PASTA, f"grafo_{nome}.tsv"), "w", encoding="utf-8", newline="\n") as f:
-            f.writelines(f"{origem}\t{tipo}\t{destino}\n" for origem, tipo, destino in sorted(triplas))
-    vizinhos = {"completo": vizinhos_de(completo), "filtrado": vizinhos_de(filtrado)}
-    entidades = {chave: {"texto": formas[chave].most_common(1)[0][0], "categoria": chave.rsplit("|", 1)[1],
-                         "ocorrencias": len(notas), "notas": sorted(notas),
-                         "vizinhos_completo": len(vizinhos["completo"].get(chave, ())),
-                         "vizinhos_filtrado": len(vizinhos["filtrado"].get(chave, ()))}
-                 for chave, notas in sorted(notas_da_entidade.items())}
-    salvar(entidades, os.path.join(PASTA, "entidades.json"))
+            self.contar_entidade(chave, texto, arquivo)
 
-    arquivos_ligados = [os.path.join(piloto.PASTA_XML, a) for a in sorted(ligadas_sem_erro)]
-    grafos = {"do texto, completo": estatisticas(completo), "do texto, filtrado": estatisticas(filtrado),
-              "das anotações (chave do exp. 1)": estatisticas(grafo_das_anotacoes(arquivos_ligados, chave_experimento1)),
-              "das anotações (mesma chave)": estatisticas(grafo_das_anotacoes(arquivos_ligados, chave_do_texto))}
-    categorias_das_entidades = {
-        "todas as entidades": dict(collections.Counter(e["categoria"] for e in entidades.values()).most_common()),
-        **{f"no grafo {nome}": dict(collections.Counter(e.rsplit("|", 1)[1] for e in vizinhos[nome]).most_common())
-           for nome in vizinhos}}
-    referencia_5c = None
-    if os.path.exists(ner.SAIDA_JSON):
-        with open(ner.SAIDA_JSON, encoding="utf-8") as f:
-            d5c = json.load(f)
-        referencia_5c = {"marcacao": d5c["teste"]["medidas"], "etapa_1": d5c["teste"]["etapa_1"],
-                         "etapa_2": d5c.get("ligar", {}).get("resumo")}
-        if referencia_5c["etapa_2"]:
-            respostas_5c = [e["resposta"] for e in d5c["ligar"]["execucoes"]]
-            referencia_5c["etapa_2"] = {**referencia_5c["etapa_2"], "pedidos_por_nota": 1.0,
-                                        "pedidos_no_limite": piloto.fracao(respostas_no_limite(respostas_5c),
-                                                                           len(respostas_5c))}
-    dados = {"notas": {"marcadas": len(marcadas), "ligadas_sem_erro": len(ligadas_sem_erro),
-                       "com_erro": sorted(a for a, r in registros.items() if r.get("erro")),
-                       "do_piloto": sorted(do_piloto)},
-             "partes": [{"parte": p["parte"], "notas_treino": len(p["notas_treino"]),
-                         "notas_validacao": len(p["notas_validacao"]), "notas_marcadas": len(p["notas"]),
-                         "epocas": len(p["historico"]),
-                         "epoca_escolhida": max(p["historico"],
-                                                key=lambda h: h["validacao"]["posicao_e_categoria"]["f1"])["epoca"],
-                         "minutos": p["minutos"], "validacao": p["validacao"], "marcadas": p["marcadas"]}
-                        for p in partes_lidas],
-             "marcacao": marcacao, "etapa_1": etapa_1, "etapa_2": etapa_2, "grafos": grafos,
-             "categorias_das_entidades": categorias_das_entidades, "referencia_5c": referencia_5c}
-    salvar(dados, SAIDA_JSON)
+    def entidades(self):
+        return {chave: {"texto": self.formas[chave].most_common(1)[0][0], "categoria": categoria_da(chave),
+                        "ocorrencias": len(notas), "notas": sorted(notas),
+                        "vizinhos_completo": len(self.vizinhos["completo"].get(chave, ())),
+                        "vizinhos_filtrado": len(self.vizinhos["filtrado"].get(chave, ()))}
+                for chave, notas in sorted(self.notas_da_entidade.items())}
 
-    pct, principais = piloto.pct, ("sem o piloto", "piloto")
+    def contar_categorias(self):
+        """Quantas entidades de cada categoria há em todas as notas e em cada grafo."""
+        def contar(chaves):
+            return dict(collections.Counter(map(categoria_da, chaves)).most_common())
+        return {"todas as entidades": contar(sorted(self.notas_da_entidade)),
+                **{f"no grafo {nome}": contar(vizinhos) for nome, vizinhos in self.vizinhos.items()}}
+
+    def gravar(self, pasta):
+        os.makedirs(pasta, exist_ok=True)
+        for nome, triplas in (("completo", self.completo), ("filtrado", self.filtrado)):
+            with open(os.path.join(pasta, f"grafo_{nome}.tsv"), "w", encoding="utf-8", newline="\n") as f:
+                f.writelines(f"{origem}\t{tipo}\t{destino}\n" for origem, tipo, destino in sorted(triplas))
+        salvar(self.entidades(), os.path.join(pasta, "entidades.json"))
+
+
+def ler_referencia_5c():
+    """As medidas do experimento 5c, para comparar, e os dados dele (nada se ele não foi rodado)."""
+    if not os.path.exists(ner.SAIDA_JSON):
+        return None, None
+    dados = ler_json(ner.SAIDA_JSON)
+    referencia = {"marcacao": dados["teste"]["medidas"], "etapa_1": dados["teste"]["etapa_1"],
+                  "etapa_2": dados.get("ligar", {}).get("resumo")}
+    if referencia["etapa_2"]:
+        respostas = [e["resposta"] for e in dados["ligar"]["execucoes"]]
+        referencia["etapa_2"] = {**referencia["etapa_2"], "pedidos_por_nota": 1.0,
+                                 "pedidos_no_limite": piloto.fracao(respostas_no_limite(respostas), len(respostas))}
+    return referencia, dados
+
+
+def epoca_escolhida(historico):
+    return max(historico, key=lambda h: h["validacao"]["posicao_e_categoria"]["f1"])["epoca"]
+
+
+def resumir_parte(p):
+    return {"parte": p["parte"], "notas_treino": len(p["notas_treino"]), "notas_validacao": len(p["notas_validacao"]),
+            "notas_marcadas": len(p["notas"]), "epocas": len(p["historico"]),
+            "epoca_escolhida": epoca_escolhida(p["historico"]), "minutos": p["minutos"],
+            "validacao": p["validacao"], "marcadas": p["marcadas"]}
+
+
+def linha_do_5c(dados_5c):
+    """A linha do experimento 5c na tabela da marcação."""
+    validacao, teste = len(dados_5c["protocolo"]["notas_validacao"]), len(dados_5c["teste"]["notas"])
+    return (f"piloto no 5c ({teste} notas)", sum(len(p) for p in partes()) - validacao - teste, validacao, teste,
+            epoca_escolhida(dados_5c["historico"]), round(dados_5c["minutos_de_treino"]),
+            {"trechos do modelo": dados_5c["teste"]["medidas"]})
+
+
+def imprimir_marcacao(dados, grupos, dados_5c):
+    pct, marcacao = piloto.pct, dados["marcacao"]
     print("\n== Marcação de conceitos: trechos com a mesma posição e categoria das anotações")
     print(f"   {'':26s}{'treino':>7s}{'validação':>10s}{'marcadas':>9s}{'época':>6s}{'min':>5s}{'F1':>7s}"
           f"{'| ajustados às palavras:':>25s}{'precisão':>9s}{'revocação':>10s}{'F1':>7s}{'(só posição)':>13s}")
     linhas = [(f"parte {p['parte']}", p["notas_treino"], p["notas_validacao"], p["notas_marcadas"],
                p["epoca_escolhida"], round(p["minutos"]), marcacao[f"parte {p['parte']}"]) for p in dados["partes"]]
-    linhas += [(f"{nome} ({len(grupos_de_notas[nome])} notas)", "", "", "", "", "", marcacao[nome]) for nome in principais]
-    if referencia_5c:
-        validacao_5c, teste_5c = len(d5c["protocolo"]["notas_validacao"]), len(d5c["teste"]["notas"])
-        epoca_5c = max(d5c["historico"], key=lambda h: h["validacao"]["posicao_e_categoria"]["f1"])["epoca"]
-        linhas.append((f"piloto no 5c ({teste_5c} notas)", sum(len(p) for p in partes()) - validacao_5c - teste_5c,
-                       validacao_5c, teste_5c, epoca_5c, round(d5c["minutos_de_treino"]),
-                       {"trechos do modelo": referencia_5c["marcacao"]}))
+    linhas += [(f"{nome} ({len(grupos[nome])} notas)", "", "", "", "", "", marcacao[nome]) for nome in PRINCIPAIS]
+    if dados_5c:
+        linhas.append(linha_do_5c(dados_5c))
     for rotulo_linha, treino, validacao, n_marcadas, epoca, minutos, m in linhas:
-        modelo, ajustado = m["trechos do modelo"], m.get("ajustados às palavras")
+        ajustado, colunas = m.get("ajustados às palavras"), ""
+        if ajustado:
+            completa = ajustado["posicao_e_categoria"]
+            colunas = (f"{pct(completa['precisao']):>9s}{pct(completa['revocacao']):>10s}{pct(completa['f1']):>7s}"
+                       f"{pct(ajustado['so_posicao']['f1']):>13s}")
         print(f"   {rotulo_linha:26s}{treino:>7}{validacao:>10}{n_marcadas:>9}{epoca:>6}{minutos:>5}"
-              f"{pct(modelo['posicao_e_categoria']['f1']):>7s}{'':25s}"
-              + (f"{pct(ajustado['posicao_e_categoria']['precisao']):>9s}{pct(ajustado['posicao_e_categoria']['revocacao']):>10s}"
-                 f"{pct(ajustado['posicao_e_categoria']['f1']):>7s}{pct(ajustado['so_posicao']['f1']):>13s}" if ajustado else ""))
+              f"{pct(m['trechos do modelo']['posicao_e_categoria']['f1']):>7s}{'':25s}{colunas}")
 
+
+def imprimir_etapa_1(etapa_1, referencia_5c):
+    pct = piloto.pct
     print("\n== Etapa 1: a lista de conceitos (trechos ajustados às palavras)")
     print(f"   {'notas':26s}{'conceitos/nota':>15s}{'anotados na lista':>19s}{'(exata)':>9s}{'categoria certa':>17s}")
-    linhas = [(f"{nome} ({etapa_1[nome]['notas']})", etapa_1[nome]) for nome in principais]
+    linhas = [(f"{nome} ({etapa_1[nome]['notas']})", etapa_1[nome]) for nome in PRINCIPAIS]
     if referencia_5c:
         linhas.append(("piloto no 5c (20)", referencia_5c["etapa_1"]))
     for rotulo_linha, r in linhas:
-        print(f"   {rotulo_linha:26s}{r['conceitos_listados_por_nota'] or 0:15.1f}{pct(r['anotados_na_lista_parcial']):>19s}"
-              f"{pct(r['anotados_na_lista_exata']):>9s}{pct(r['categoria_certa']):>17s}")
+        print(f"   {rotulo_linha:26s}{r['conceitos_listados_por_nota'] or 0:15.1f}"
+              f"{pct(r['anotados_na_lista_parcial']):>19s}{pct(r['anotados_na_lista_exata']):>9s}"
+              f"{pct(r['categoria_certa']):>17s}")
 
+
+def imprimir_linha_da_etapa_2(rotulo_linha, r):
+    pct = piloto.pct
+    if not r["notas"]:
+        print(f"   {rotulo_linha:34s}    (nenhuma nota ligada ainda)")
+        return
+    print(f"   {rotulo_linha:34s}{r['pedidos_por_nota']:13.1f}{pct(r['pedidos_no_limite']):>10s}"
+          f"{r['relacoes_por_nota']:14.1f}{pct(r['relacoes_anotadas_achadas_parcial']):>18s}"
+          f"{pct(r['relacoes_anotadas_achadas_exata']):>9s}{pct(r['negacoes_achadas_parcial']):>10s}"
+          f"{pct(r['relacoes_novas']):>8s}{r['segundos_por_nota']:8.0f}{r['respostas_cortadas']:>10}")
+
+
+def imprimir_etapa_2(etapa_2, referencia_5c, tamanhos_das_religadas):
     print(f"\n== Etapa 2: as relações do {categorias.MODELO} (no limite: pedidos com {piloto.MAX_RELACOES} relações"
           f" na resposta, o limite)")
     print(f"   {'notas':34s}{'pedidos/nota':>13s}{'no limite':>10s}{'relações/nota':>14s}{'anotadas achadas':>18s}"
           f"{'(exata)':>9s}{'negações':>10s}{'novas':>8s}{'s/nota':>8s}{'cortadas':>10s}")
-
-    def linha_da_etapa_2(rotulo_linha, r):
-        if not r["notas"]:
-            print(f"   {rotulo_linha:34s}    (nenhuma nota ligada ainda)")
-            return
-        print(f"   {rotulo_linha:34s}{r['pedidos_por_nota']:13.1f}{pct(r['pedidos_no_limite']):>10s}"
-              f"{r['relacoes_por_nota']:14.1f}{pct(r['relacoes_anotadas_achadas_parcial']):>18s}"
-              f"{pct(r['relacoes_anotadas_achadas_exata']):>9s}{pct(r['negacoes_achadas_parcial']):>10s}"
-              f"{pct(r['relacoes_novas']):>8s}{r['segundos_por_nota']:8.0f}{r['respostas_cortadas']:>10}")
-
     for nome in ("sem o piloto", "sem o piloto, inteiras", "sem o piloto, em pedaços", "piloto"):
-        linha_da_etapa_2(f"{nome} ({etapa_2[nome]['notas']})", etapa_2[nome])
+        imprimir_linha_da_etapa_2(f"{nome} ({etapa_2[nome]['notas']})", etapa_2[nome])
     if referencia_5c and referencia_5c["etapa_2"]:
-        linha_da_etapa_2("piloto no 5c (20)", referencia_5c["etapa_2"])
-    if religadas:
-        tamanhos = [len(listas[a]) for a in religadas]
-        print(f"   as {len(religadas)} notas sem o piloto com {min(tamanhos)} a {max(tamanhos)} conceitos, ligadas"
-              f" inteiras e de novo em pedaços:")
+        imprimir_linha_da_etapa_2("piloto no 5c (20)", referencia_5c["etapa_2"])
+    if tamanhos_das_religadas:
+        print(f"   as {len(tamanhos_das_religadas)} notas sem o piloto com {min(tamanhos_das_religadas)} a"
+              f" {max(tamanhos_das_religadas)} conceitos, ligadas inteiras e de novo em pedaços:")
         for forma in ("inteiras", "em pedaços"):
-            linha_da_etapa_2(f"   {forma}", etapa_2[f"mesmas notas, {forma}"])
+            imprimir_linha_da_etapa_2(f"   {forma}", etapa_2[f"mesmas notas, {forma}"])
     print(f"\n   regras de categoria (fração das relações){''.join(f'{s:>17s}' for s in categorias.SITUACOES)}")
-    for nome in principais:
+    for nome in PRINCIPAIS:
         for grupo, r in etapa_2[nome]["regras"].items():
             rotulo_linha = f"{nome}, {grupo} ({r['relacoes']})"
-            print(f"   {rotulo_linha:43s}{''.join(f'{pct(r[s]):>17s}' for s in categorias.SITUACOES)}")
+            print(f"   {rotulo_linha:43s}{''.join(f'{piloto.pct(r[s]):>17s}' for s in categorias.SITUACOES)}")
 
-    print(f"\n== Grafos das {len(ligadas_sem_erro)} notas ligadas")
+
+def imprimir_grafos(grafos, por_categoria, n_notas):
+    pct = piloto.pct
+    print(f"\n== Grafos das {n_notas} notas ligadas")
     print(f"   {'grafo':34s}{'entidades':>10s}{'triplas':>9s}{'tipos':>6s}{'vizinhos':>9s}{'(mediana)':>10s}"
           f"{'um vizinho':>11s}{'maior parte ligada':>19s}{'triplas em 2+ notas':>20s}")
     for nome, g in grafos.items():
@@ -565,9 +586,62 @@ def montar():
               f"{pct(g['triplas_em_duas_notas_ou_mais']):>20s}")
     for nome in ("do texto, completo", "do texto, filtrado"):
         print(f"   tipos no grafo {nome}: {grafos[nome]['tipos']}")
-    for nome, contagem in categorias_das_entidades.items():
+    for nome, contagem in por_categoria.items():
         print(f"   entidades por categoria, {nome}: {contagem}")
-    print(f"\nGrafos e entidades em {os.path.relpath(PASTA, RAIZ)}; medidas em {os.path.relpath(SAIDA_JSON, RAIZ)}")
+
+
+def medir(marcadas, ligadas, grupos):
+    """As medidas da marcação, da etapa 1 e da etapa 2 em cada grupo de notas."""
+    return {"marcacao": {nome: marcadas.medir_marcacao(notas) for nome, notas in grupos.items()},
+            "etapa_1": {nome: {"notas": len(notas),
+                               **categorias.resumir_conceitos([marcadas.avaliacoes[a] for a in notas])}
+                        for nome, notas in grupos.items()},
+            "etapa_2": {nome: resumir_etapa_2([ligadas[a] for a in notas if a in ligadas])
+                        for nome, notas in grupos.items()}}
+
+
+def medir_grafos(grafo, ligadas):
+    """O tamanho e as ligações dos grafos do texto e, nas mesmas notas, do grafo das anotações."""
+    arquivos = [os.path.join(piloto.PASTA_XML, a) for a in sorted(ligadas)]
+    return {"do texto, completo": estatisticas(grafo.completo), "do texto, filtrado": estatisticas(grafo.filtrado),
+            "das anotações (chave do exp. 1)": estatisticas(grafo_das_anotacoes(arquivos, chave_experimento1)),
+            "das anotações (mesma chave)": estatisticas(grafo_das_anotacoes(arquivos, chave_do_texto))}
+
+
+def ler_partes_prontas():
+    prontas = [arquivo_conceitos(k) for k in range(1, PARTES + 1) if os.path.exists(arquivo_conceitos(k))]
+    if not prontas:
+        sys.exit("Nenhuma parte treinada ainda: rode antes a parte treinar.")
+    return [ler_json(arquivo) for arquivo in prontas]
+
+
+def montar():
+    partes_lidas = ler_partes_prontas()
+    marcadas, registros = NotasMarcadas(partes_lidas), registros_de_relacoes()
+    ligadas = {a: r for a, r in registros.items() if a in marcadas.itens and em_dia(r, marcadas.itens[a])}
+    do_piloto = {os.path.basename(a) for a in ner.divisao()[2]}
+    if len(marcadas.itens) < sum(len(p) for p in partes()) or len(ligadas) < len(marcadas.itens):
+        print(f"Atenção: resultado parcial. {len(marcadas.itens)} notas marcadas, {len(ligadas)} ligadas sem erro")
+
+    grafo = GrafoDoTexto(marcadas.listas, ligadas)
+    grafo.gravar(PASTA)
+    grupos = agrupar_notas(marcadas, do_piloto, partes_lidas)
+    religadas, medidas_das_religadas = comparar_religadas(marcadas, ligadas, grupos["sem o piloto"])
+    referencia_5c, dados_5c = ler_referencia_5c()
+    dados = {"notas": {"marcadas": len(marcadas.itens), "ligadas_sem_erro": len(ligadas),
+                       "com_erro": sorted(a for a, r in registros.items() if r.get("erro")),
+                       "do_piloto": sorted(do_piloto)},
+             "partes": [resumir_parte(p) for p in partes_lidas], **medir(marcadas, ligadas, grupos),
+             "grafos": medir_grafos(grafo, ligadas), "categorias_das_entidades": grafo.contar_categorias(),
+             "referencia_5c": referencia_5c}
+    dados["etapa_2"].update(medidas_das_religadas)
+    salvar(dados, SAIDA_JSON)
+
+    imprimir_marcacao(dados, grupos, dados_5c)
+    imprimir_etapa_1(dados["etapa_1"], referencia_5c)
+    imprimir_etapa_2(dados["etapa_2"], referencia_5c, [len(marcadas.listas[a]) for a in religadas])
+    imprimir_grafos(dados["grafos"], dados["categorias_das_entidades"], len(ligadas))
+    print(f"\nGrafos e entidades em {relativo(PASTA)}; medidas em {relativo(SAIDA_JSON)}")
 
 
 def main():

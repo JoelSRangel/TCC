@@ -65,61 +65,64 @@ def estrutura(nos, arestas):
     }
 
 
+def mostrar_tabela(m, u):
+    """m e u: a estrutura do grafo por menção e a do unificado."""
+    def linha(nome, formatar):
+        print(f"   {nome:40s} {formatar(m):>16s} {formatar(u):>16s}")
+
+    print("1. Tabela da seção 4.1")
+    print(f"   {'':40s} {'Por menção':>16s} {'Unificado':>16s}")
+    linha("Nós", lambda x: f"{x['nos']}")
+    linha("Arestas", lambda x: f"{x['arestas']}")
+    linha("Nós isolados", lambda x: f"{x['isolados']} ({100 * x['isolados'] / x['nos']:.1f}%)")
+    linha("Componentes conexos (sem os isolados)", lambda x: f"{x['componentes_sem_isolados']}")
+    linha("Maior componente conexo", lambda x: f"{x['maior_componente']} nós")
+    linha("Grau médio dos nós com alguma aresta", lambda x: f"{x['grau_medio_com_aresta']:.2f}")
+    linha("Grau máximo", lambda x: f"{x['grau_max']}")
+
+
+def mostrar_graus(grau):
+    print("\n3. Distribuição de grau dos nós com alguma aresta (grafo unificado)")
+    print("   [texto: 64,6% com uma aresta, 17,6% com duas, três nós com mais de 100: 281, 207 e 124]")
+    graus = [g for g in grau.values() if g > 0]
+    for minimo, maximo, nome in ((1, 1, "grau 1"), (2, 2, "grau 2"), (3, 9, "grau 3 a 9"), (10, 99, "grau 10 a 99"),
+                                 (100, max(graus), "grau 100 ou mais")):
+        n = sum(minimo <= g <= maximo for g in graus)
+        print(f"   {nome:17s} {n:5d} nós ({100 * n / len(graus):.1f}%)")
+    print("   nós de maior grau:")
+    for conceito, g in grau.most_common(3):
+        texto, tag = conceito.split("|", 1)
+        print(f"      {texto} [{tag}]: {g}")
+
+
+def conferir_com_o_neo4j(u):
+    with open(ESTATISTICAS_NEO4J, encoding="utf-8") as f:
+        neo4j = json.load(f)
+    print("\n4. Conferência com as estatísticas calculadas no Neo4j")
+    for campo, aqui in (("total_nos", "nos"), ("total_arestas", "arestas"), ("nos_isolados", "isolados"),
+                        ("num_componentes_conexos", "componentes"), ("tamanho_maior_componente", "maior_componente"),
+                        ("grau_max", "grau_max")):
+        igual = "ok" if float(neo4j[campo]) == float(u[aqui]) else "DIFERENTE"
+        print(f"   {campo}: Neo4j {neo4j[campo]} | script {u[aqui]} -> {igual}")
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     nos_m, arestas_m, nos_u, ocorrencias = ler_corpus()
-    m = estrutura(nos_m, arestas_m)
     u = estrutura(nos_u, list(ocorrencias))
-
-    print("1. Tabela da seção 4.1")
-    linhas = [
-        ("Nós", f"{m['nos']}", f"{u['nos']}"),
-        ("Arestas", f"{m['arestas']}", f"{u['arestas']}"),
-        ("Nós isolados", f"{m['isolados']} ({100 * m['isolados'] / m['nos']:.1f}%)",
-         f"{u['isolados']} ({100 * u['isolados'] / u['nos']:.1f}%)"),
-        ("Componentes conexos (sem os isolados)", f"{m['componentes_sem_isolados']}",
-         f"{u['componentes_sem_isolados']}"),
-        ("Maior componente conexo", f"{m['maior_componente']} nós", f"{u['maior_componente']} nós"),
-        ("Grau médio dos nós com alguma aresta", f"{m['grau_medio_com_aresta']:.2f}",
-         f"{u['grau_medio_com_aresta']:.2f}"),
-        ("Grau máximo", f"{m['grau_max']}", f"{u['grau_max']}"),
-    ]
-    print(f"   {'':40s} {'Por menção':>16s} {'Unificado':>16s}")
-    for nome, a, b in linhas:
-        print(f"   {nome:40s} {a:>16s} {b:>16s}")
+    mostrar_tabela(estrutura(nos_m, arestas_m), u)
 
     print("\n2. Outros números da seção 4.1")
-    uma_vez = sum(1 for c in ocorrencias.values() if c == 1)
+    uma_vez = sum(c == 1 for c in ocorrencias.values())
     print(f"   arestas que aparecem uma única vez: {100 * uma_vez / len(ocorrencias):.1f}%  [texto: 89,8%]")
     print(f"   nós com alguma aresta: {u['nos_com_aresta']}  [texto: 7.961]")
     print(f"   maior componente / nós com aresta: {100 * u['maior_componente'] / u['nos_com_aresta']:.1f}%"
           "  [texto: 70,8%]")
     print(f"   grau médio considerando todos os nós: {u['grau_medio_todos']:.2f}"
           f" | mediana: {u['grau_mediano']}")
-
-    print("\n3. Distribuição de grau dos nós com alguma aresta (grafo unificado)")
-    print("   [texto: 64,6% com uma aresta, 17,6% com duas, três nós com mais de 100: 281, 207 e 124]")
-    graus = [g for g in u["grau"].values() if g > 0]
-    faixas = [(1, 1, "grau 1"), (2, 2, "grau 2"), (3, 9, "grau 3 a 9"),
-              (10, 99, "grau 10 a 99"), (100, 10 ** 9, "grau 100 ou mais")]
-    for minimo, maximo, nome in faixas:
-        n = sum(1 for g in graus if minimo <= g <= maximo)
-        print(f"   {nome:17s} {n:5d} nós ({100 * n / len(graus):.1f}%)")
-    print("   nós de maior grau:")
-    for conceito, g in u["grau"].most_common(3):
-        texto, tag = conceito.split("|", 1)
-        print(f"      {texto} [{tag}]: {g}")
-
-    if not os.path.exists(ESTATISTICAS_NEO4J):
-        return
-    with open(ESTATISTICAS_NEO4J, encoding="utf-8") as f:
-        neo4j = json.load(f)
-    print("\n4. Conferência com as estatísticas calculadas no Neo4j")
-    for campo, valor in (("total_nos", u["nos"]), ("total_arestas", u["arestas"]), ("nos_isolados", u["isolados"]),
-                         ("num_componentes_conexos", u["componentes"]),
-                         ("tamanho_maior_componente", u["maior_componente"]), ("grau_max", u["grau_max"])):
-        igual = "ok" if float(neo4j[campo]) == float(valor) else "DIFERENTE"
-        print(f"   {campo}: Neo4j {neo4j[campo]} | script {valor} -> {igual}")
+    mostrar_graus(u["grau"])
+    if os.path.exists(ESTATISTICAS_NEO4J):
+        conferir_com_o_neo4j(u)
 
 
 if __name__ == "__main__":

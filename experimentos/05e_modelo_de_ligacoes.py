@@ -1,18 +1,18 @@
 """
 Experimento 5e: um modelo treinado com as anotações decide quais conceitos se ligam.
 
-O BioBERTpt classifica cada par de conceitos a até 60 caracteres: sem ligação, associação ou negação. Treina em 200 notas,
-escolhe a época e o limiar em 30 e é medido em 50, ao lado do qwen2.5:7b e da regra de ligar conceitos vizinhos no texto.
+O BioBERTpt classifica cada par de conceitos a até 60 caracteres: sem ligação, associação ou negação. Treina em 200
+notas, escolhe a época e o limiar em 30 e é medido em 50, ao lado do qwen2.5:7b e da regra de ligar conceitos vizinhos
+no texto.
 
 Saída: results/experimento5e_teste.json
 
 Uso (ambiente conda): python experimentos/05e_modelo_de_ligacoes.py
 """
 import argparse
+import collections
 import copy
-import html
-import importlib.util
-import json
+import math
 import os
 import random
 import re
@@ -20,7 +20,8 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 
-RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from comum import RAIZ, carregar, ler_json, relativo
+
 SAIDA_JSON = os.path.join(RAIZ, "results", "experimento5e_teste.json")
 SEMENTE = 0
 CLASSES = ("nenhuma", "associated_with", "negation_of")
@@ -46,16 +47,8 @@ TIPOS_PELAS_CATEGORIAS = (
     ("tem_tempo", {"doenca", "medicamento", "exame", "sinal_sintoma", "procedimento"}, {"tempo"}),
 )
 
-
-def carregar(nome, arquivo):
-    spec = importlib.util.spec_from_file_location(nome, os.path.join(RAIZ, "experimentos", arquivo))
-    modulo = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(modulo)
-    return modulo
-
-
 # Partes, listas de conceitos e relações do qwen: as do experimento 5d (e, por ele, do 5c, do 5b e do 5)
-grafo = carregar("grafo", "05d_grafo_do_texto.py")
+grafo = carregar("05d_grafo_do_texto.py")
 ner, piloto = grafo.ner, grafo.piloto
 INDICE = {c: i for i, c in enumerate(ner.CATEGORIAS)}
 
@@ -64,22 +57,12 @@ def anotacoes_e_relacoes(arquivo, texto):
     """Os conceitos anotados, {(início, fim): categoria}, e as relações anotadas, {(conceito, conceito): classe}, com o
     par na ordem do texto."""
     raiz = ET.parse(arquivo).getroot()
-    por_id, conceitos = {}, {}
+    por_id, conceitos, relacoes = {}, {}, {}
     for a in raiz.iter("annotation"):
-        inicio, fim, alvo = int(a.get("start")), int(a.get("end")), html.unescape(a.get("text") or "")
-        if ner.sem_espacos(texto[inicio:fim]) != ner.sem_espacos(alvo):
-            i = texto.find(alvo, max(0, inicio - 30), fim + 30)
-            if i < 0:
-                continue
-            inicio, fim = i, i + len(alvo)
-        while inicio < fim and texto[inicio].isspace():
-            inicio += 1
-        while fim > inicio and texto[fim - 1].isspace():
-            fim -= 1
-        if fim > inicio:
-            por_id[a.get("id")] = (inicio, fim)
-            conceitos.setdefault((inicio, fim), ner.rotulo(a.get("tag") or ""))
-    relacoes = {}
+        lugar, _ = ner.localizar(a, texto)
+        if lugar and lugar[1] > lugar[0]:
+            por_id[a.get("id")] = lugar
+            conceitos.setdefault(lugar, ner.rotulo(a.get("tag") or ""))
     for r in raiz.iter("rel"):
         a, b = por_id.get(r.get("annotation1")), por_id.get(r.get("annotation2"))
         if a and b and a != b and r.get("reltype") in CLASSES:
@@ -90,16 +73,19 @@ def anotacoes_e_relacoes(arquivo, texto):
 def relacoes_entre_conceitos(arquivo):
     """As relações anotadas como piloto.ler_nota as lê, sem as que tocam um valor ou um tempo."""
     raiz = ET.parse(arquivo).getroot()
-    anotacoes = {a.get("id"): (a.get("text") or "", ner.rotulo(a.get("tag") or "")) for a in raiz.findall(".//annotation")}
-    return [(anotacoes[r.get("annotation1")][0], r.get("reltype"), anotacoes[r.get("annotation2")][0])
-            for r in raiz.findall(".//rel")
-            if r.get("annotation1") in anotacoes and r.get("annotation2") in anotacoes
-            and not {anotacoes[r.get("annotation1")][1], anotacoes[r.get("annotation2")][1]} & LITERAIS]
+    anotacoes = {a.get("id"): (a.get("text") or "", ner.rotulo(a.get("tag") or ""))
+                 for a in raiz.findall(".//annotation")}
+    saida = []
+    for r in raiz.findall(".//rel"):
+        a, b = anotacoes.get(r.get("annotation1")), anotacoes.get(r.get("annotation2"))
+        if a and b and not {a[1], b[1]} & LITERAIS:
+            saida.append((a[0], r.get("reltype"), b[0]))
+    return saida
 
 
 def preparar(tokenizador, arquivo, item=None):
-    """Texto, tokens, conceitos anotados e relações anotadas de uma nota; com o item marcado no 5d, também os
-    conceitos marcados pelo modelo de conceitos (ajustados às palavras, como no 5d)."""
+    """Texto, tokens, conceitos e relações anotadas de uma nota. Com o item marcado no 5d (notas de teste), também os
+    conceitos que o modelo de conceitos marcou e o que as medidas usam."""
     texto = ner.texto_cru(arquivo)
     anotados, relacoes = anotacoes_e_relacoes(arquivo, texto)
     codigo = tokenizador(texto, add_special_tokens=False, return_offsets_mapping=True)
@@ -108,6 +94,7 @@ def preparar(tokenizador, arquivo, item=None):
     if item:
         _, spans, nota["lista"] = grafo.conceitos_da_nota(item)
         nota["marcados"] = {(a, b): c for a, b, c in spans}
+        nota["nota"], nota["relacoes_entre_conceitos"] = piloto.ler_nota(arquivo), relacoes_entre_conceitos(arquivo)
     return nota
 
 
@@ -118,32 +105,46 @@ def faixa(texto, s1, s2):
     return k + len(FAIXAS) * bool(re.search(FIM_DE_FRASE, texto[min(s1[1], s2[1]):max(s1[0], s2[0])]))
 
 
+def conceitos_na_janela(conceitos, offsets, a, b):
+    """Os conceitos que cabem inteiros nos tokens de a a b: ((início, fim), categoria, primeiro e último token)."""
+    dentro = []
+    for (inicio, fim), categoria in sorted(conceitos.items()):
+        if inicio < offsets[a][0] or fim > offsets[b - 1][1]:
+            continue
+        tokens = [k for k in range(a, b) if offsets[k][0] < fim and offsets[k][1] > inicio]
+        if tokens:  # posições no exemplo, depois do token especial do começo
+            dentro.append(((inicio, fim), categoria, tokens[0] - a + 1, tokens[-1] - a + 2))
+    return dentro
+
+
+def pares_candidatos(nota, conceitos):
+    """Os pares de conceitos a até DISTANCIA_MAXIMA caracteres, com a classe anotada e a entrada do modelo."""
+    pares = []
+    for x, (s1, c1, a1, b1) in enumerate(conceitos):
+        for s2, c2, a2, b2 in conceitos[x + 1:]:
+            if s2[0] - s1[1] > DISTANCIA_MAXIMA:
+                break  # os conceitos estão em ordem: os seguintes estão ainda mais longe
+            pares.append({"par": (s1, s2), "categorias": (c1, c2), "classe": nota["relacoes"].get((s1, s2), 0),
+                          "entrada": (a1, b1, a2, b2, INDICE[c1], INDICE[c2], faixa(nota["texto"], s1, s2))})
+    return pares
+
+
 def janelas_da_nota(nota, conceitos, tokenizador):
     """As janelas de tokens da nota (as mesmas do 5c), cada uma com os pares candidatos entre os conceitos que
     cabem inteiros nela. conceitos: {(início, fim): categoria}."""
-    saida, offsets = [], nota["offsets"]
+    saida = []
     for a, b in ner.janelas(len(nota["ids"])):
-        dentro = []
-        for (i, f), categoria in sorted(conceitos.items()):
-            if i >= offsets[a][0] and f <= offsets[b - 1][1]:
-                tokens = [k for k in range(a, b) if offsets[k][0] < f and offsets[k][1] > i]
-                if tokens:  # posições no exemplo, depois do token especial do começo
-                    dentro.append(((i, f), categoria, tokens[0] - a + 1, tokens[-1] - a + 2))
-        pares = []
-        for x in range(len(dentro)):
-            for y in range(x + 1, len(dentro)):
-                (s1, c1, a1, b1), (s2, c2, a2, b2) = dentro[x], dentro[y]
-                if s2[0] - s1[1] > DISTANCIA_MAXIMA:
-                    break  # os conceitos estão em ordem: os seguintes estão ainda mais longe
-                pares.append({"par": (s1, s2), "categorias": (c1, c2), "classe": nota["relacoes"].get((s1, s2), 0),
-                              "entrada": (a1, b1, a2, b2, INDICE[c1], INDICE[c2], faixa(nota["texto"], s1, s2))})
+        pares = pares_candidatos(nota, conceitos_na_janela(conceitos, nota["offsets"], a, b))
         if pares:
             saida.append({"ids": [tokenizador.cls_token_id, *nota["ids"][a:b], tokenizador.sep_token_id],
                           "pares": pares})
     return saida
 
 
-def criar_modelo(torch, transformers):
+def criar_modelo():
+    import torch
+    import transformers
+
     class Ligacoes(torch.nn.Module):
         """O BioBERTpt lê a janela; cada conceito é a média dos seus tokens, e uma camada pequena diz a classe
         do par a partir dos dois conceitos, das categorias e da distância."""
@@ -166,14 +167,18 @@ def criar_modelo(torch, transformers):
 
             janela, a1, b1, a2, b2, c1, c2, d = pares.T
             e1, e2 = media(janela, a1, b1), media(janela, a2, b2)
-            return self.cabeca(torch.cat([e1, e2, e1 * e2, self.categoria(c1), self.categoria(c2), self.distancia(d)], -1))
+            partes = [e1, e2, e1 * e2, self.categoria(c1), self.categoria(c2), self.distancia(d)]
+            return self.cabeca(torch.cat(partes, -1))
 
     return Ligacoes()
 
 
-def tensores(torch, janelas, pad):
+def tensores(janelas, enchimento):
+    """ids, máscara, entradas dos pares e classes de um lote de janelas."""
+    import torch
+
     maior = max(len(j["ids"]) for j in janelas)
-    ids = torch.full((len(janelas), maior), pad)
+    ids = torch.full((len(janelas), maior), enchimento)
     mascara = torch.zeros((len(janelas), maior), dtype=torch.long)
     pares, classes = [], []
     for linha, j in enumerate(janelas):
@@ -183,15 +188,16 @@ def tensores(torch, janelas, pad):
     return ids, mascara, torch.tensor(pares), torch.tensor(classes)
 
 
-def pontuar(torch, modelo, tokenizador, nota, conceitos):
+def pontuar(modelo, tokenizador, nota, conceitos):
     """A chance de cada classe para cada par candidato; num par que cai em duas janelas, vale a janela em que a
     ligação é mais provável."""
-    melhor = {}
-    janelas = janelas_da_nota(nota, conceitos, tokenizador)
+    import torch
+
+    melhor, janelas = {}, janelas_da_nota(nota, conceitos, tokenizador)
     with torch.no_grad():
         for i in range(0, len(janelas), 8):
             lote = janelas[i:i + 8]
-            chances = torch.softmax(modelo(*tensores(torch, lote, tokenizador.pad_token_id)[:3]), -1).tolist()
+            chances = torch.softmax(modelo(*tensores(lote, tokenizador.pad_token_id)[:3]), -1).tolist()
             for p, c in zip([p for j in lote for p in j["pares"]], chances):
                 if p["par"] not in melhor or c[0] < melhor[p["par"]][0]:
                     melhor[p["par"]] = c
@@ -217,45 +223,50 @@ def melhor_limiar(pontos, gabarito):
                 for limiar in LIMIARES), key=lambda x: x[1]["f1"])
 
 
-def treinar(torch, transformers, tokenizador, treino, validacao):
+def criar_otimizador(modelo):
+    """Uma taxa para o BioBERTpt e outra, maior, para as camadas novas."""
+    import torch
+
+    cabeca = [p for nome, p in modelo.named_parameters() if not nome.startswith("bert.")]
+    return torch.optim.AdamW([{"params": modelo.bert.parameters(), "lr": TAXA},
+                              {"params": cabeca, "lr": TAXA_DA_CABECA}], weight_decay=0.01)
+
+
+def perda_do_lote(modelo, lote, enchimento):
+    import torch
+
+    ids, mascara, entrada, classes = tensores(lote, enchimento)
+    return torch.nn.functional.cross_entropy(modelo(ids, mascara, entrada), classes)
+
+
+def treinar(tokenizador, treino, validacao):
     """Treina nas notas de treino e devolve o modelo da época com o maior F1 na validação (com o melhor limiar),
     o limiar e o histórico."""
+    import torch
+
     torch.manual_seed(SEMENTE)
     exemplos = [j for n in treino for j in janelas_da_nota(n, n["anotados"], tokenizador)]
-    modelo = criar_modelo(torch, transformers)
-    cabeca = [p for nome, p in modelo.named_parameters() if not nome.startswith("bert.")]
-    otimizador = torch.optim.AdamW([{"params": modelo.bert.parameters(), "lr": TAXA},
-                                    {"params": cabeca, "lr": TAXA_DA_CABECA}], weight_decay=0.01)
-    passos = EPOCAS * -(-len(exemplos) // LOTE)
-    aquecimento = max(1, passos // 10)  # as taxas sobem nos primeiros 10% dos passos e depois descem até zero, como no 5c
-    agenda = torch.optim.lr_scheduler.LambdaLR(
-        otimizador, lambda p: min((p + 1) / aquecimento, max(0.0, (passos - p) / (passos - aquecimento))))
+    modelo = criar_modelo()
+    otimizador = criar_otimizador(modelo)
+    agenda = ner.criar_agenda(otimizador, EPOCAS * math.ceil(len(exemplos) / LOTE))
     pares = [p["classe"] for j in exemplos for p in j["pares"]]
     print(f"{len(exemplos)} janelas de treino com {len(pares)} pares candidatos ({sum(c > 0 for c in pares)} ligados);"
           f" até {EPOCAS} épocas; PyTorch {torch.__version__} com {torch.get_num_threads()} threads")
+
     gabarito = {n["arquivo"]: n["relacoes"] for n in validacao}
     historico, melhor, sem_melhorar = [], None, 0
     for epoca in range(1, EPOCAS + 1):
-        modelo.train()
-        comeco, perdas = time.time(), []
-        ordem = list(range(len(exemplos)))
+        comeco, ordem = time.time(), list(exemplos)
         random.Random(SEMENTE + epoca).shuffle(ordem)
-        for i in range(0, len(ordem), LOTE):
-            ids, mascara, entrada, classes = tensores(torch, [exemplos[k] for k in ordem[i:i + LOTE]],
-                                                      tokenizador.pad_token_id)
-            perda = torch.nn.functional.cross_entropy(modelo(ids, mascara, entrada), classes)
-            perda.backward()
-            torch.nn.utils.clip_grad_norm_(modelo.parameters(), 1.0)
-            otimizador.step()
-            agenda.step()
-            otimizador.zero_grad()
-            perdas.append(perda.item())
+        perda = ner.treinar_epoca(modelo, otimizador, agenda,
+                                  (perda_do_lote(modelo, ordem[i:i + LOTE], tokenizador.pad_token_id)
+                                   for i in range(0, len(ordem), LOTE)))
         modelo.eval()
-        pontos = {n["arquivo"]: pontuar(torch, modelo, tokenizador, n, n["anotados"]) for n in validacao}
+        pontos = {n["arquivo"]: pontuar(modelo, tokenizador, n, n["anotados"]) for n in validacao}
         limiar, m = melhor_limiar(pontos, gabarito)
-        historico.append({"epoca": epoca, "perda_media": sum(perdas) / len(perdas), "limiar": limiar, "validacao": m,
+        historico.append({"epoca": epoca, "perda_media": perda, "limiar": limiar, "validacao": m,
                           "minutos": round((time.time() - comeco) / 60, 1)})
-        print(f"   época {epoca}: perda {historico[-1]['perda_media']:.3f}; validação F1 {100 * m['f1']:.1f}%"
+        print(f"   época {epoca}: perda {perda:.3f}; validação F1 {100 * m['f1']:.1f}%"
               f" (precisão {100 * m['precisao']:.1f}%, revocação {100 * m['revocacao']:.1f}%, limiar {limiar});"
               f" {historico[-1]['minutos']} min")
         if melhor is None or m["f1"] > melhor[0]:
@@ -284,17 +295,17 @@ def tipo_da_ligacao(c1, c2, classe):
 def como_relacoes(nota, ligados):
     """As relações de uma nota no formato do qwen ({origem, relacao, destino}, mais as categorias), sem repetir.
     ligados: {(conceito, conceito): (categoria, categoria, classe)}."""
-    saida, vistas = [], set()
+    saida = {}
     for (s1, s2), (c1, c2, classe) in sorted(ligados.items()):
         tipo, trocar = tipo_da_ligacao(c1, c2, classe)
         t1, t2 = (" ".join(nota["texto"][a:b].split()) for a, b in (s1, s2))
         if trocar:
             t1, t2, c1, c2 = t2, t1, c2, c1
-        chave = (piloto.normalizar(t1), tipo, piloto.normalizar(t2))
-        if chave[0] and chave[2] and chave not in vistas:
-            vistas.add(chave)
-            saida.append({"origem": t1, "relacao": tipo, "destino": t2, "categorias": [c1, c2]})
-    return saida
+        relacao = {"origem": t1, "relacao": tipo, "destino": t2, "categorias": [c1, c2]}
+        chave = piloto.chave_da_relacao(relacao)
+        if chave[0] and chave[2]:
+            saida.setdefault(chave, relacao)
+    return list(saida.values())
 
 
 def do_modelo(nota, conceitos, pontos, limiar):
@@ -312,23 +323,24 @@ def dos_vizinhos(nota):
     return como_relacoes(nota, ligados)
 
 
+def chance_de_ligacao(pontos, mencoes_1, mencoes_2):
+    """A maior chance de ligação que o modelo treinado dá entre as menções de dois conceitos."""
+    pares = [tuple(sorted((m1, m2))) for m1 in mencoes_1 for m2 in mencoes_2]
+    return max((1 - pontos[par][0] for par in pares if par in pontos), default=0.0)
+
+
 def do_qwen(nota, registro, pontos=None, limiar=None):
-    """As relações do qwen no 5d, com as categorias das pontas (ponta do 5d). Com os pontos do modelo treinado, só
-    as que ele também aceita: a maior chance de ligação entre as menções dos dois conceitos na nota."""
+    """As relações do qwen no 5d, com as categorias das pontas (ponta do 5d). Com os pontos do modelo treinado, só as
+    que ele também aceita."""
     conceitos = {piloto.normalizar(c["texto"]): c["categoria"] for c in nota["lista"]}
-    mencoes = {}
-    for (a, b) in nota["marcados"]:
-        mencoes.setdefault(piloto.normalizar(" ".join(nota["texto"][a:b].split())), []).append((a, b))
+    mencoes = collections.defaultdict(list)
+    for a, b in nota["marcados"]:
+        mencoes[piloto.normalizar(" ".join(nota["texto"][a:b].split()))].append((a, b))
     saida = []
     for r in registro["relacoes"]:
-        chaves = [grafo.ponta(r[k], conceitos).rsplit("|", 1) for k in ("origem", "destino")]
-        if pontos is not None:
-            chance = max((1 - pontos[tuple(sorted((m1, m2)))][0]
-                          for m1 in mencoes.get(chaves[0][0], []) for m2 in mencoes.get(chaves[1][0], [])
-                          if tuple(sorted((m1, m2))) in pontos), default=0.0)
-            if chance < limiar:
-                continue
-        saida.append({**r, "categorias": [chaves[0][1], chaves[1][1]]})
+        (t1, c1), (t2, c2) = (grafo.ponta(r[k], conceitos).rsplit("|", 1) for k in ("origem", "destino"))
+        if pontos is None or chance_de_ligacao(pontos, mencoes[t1], mencoes[t2]) >= limiar:
+            saida.append({**r, "categorias": [c1, c2]})
     return saida
 
 
@@ -351,6 +363,52 @@ def medir(notas, relacoes_por_nota):
     return resultado
 
 
+def sortear_notas(args, tokenizador):
+    """As notas de treino e de validação, das partes 2 a 5, e as de teste, da parte 1, todas fora do piloto."""
+    do_piloto = {os.path.basename(a) for a in ner.divisao()[2]}
+    partes = [[a for a in p if os.path.basename(a) not in do_piloto] for p in grafo.partes()]
+    resto = random.Random(SEMENTE).sample(sorted(a for p in partes[1:] for a in p), args.treino + args.validacao)
+    arquivos_teste = sorted(random.Random(SEMENTE).sample(partes[0], args.teste))
+    itens = {n["arquivo"]: n for n in ler_json(grafo.arquivo_conceitos(1))["notas"]}
+    return ([preparar(tokenizador, a) for a in sorted(resto[:args.treino])],
+            [preparar(tokenizador, a) for a in sorted(resto[args.treino:])],
+            [preparar(tokenizador, a, itens[os.path.basename(a)]) for a in arquivos_teste])
+
+
+def ligar_de_cada_forma(teste, pontos, pontos_anotados, limiar):
+    """{forma: {nota: relações}}, do modelo treinado e das formas com que ele é comparado."""
+    registros = grafo.registros_de_relacoes()
+    formas = {
+        "qwen (5d)": lambda n, a: do_qwen(n, registros[a]),
+        "vizinhos": lambda n, a: dos_vizinhos(n),
+        "modelo treinado": lambda n, a: do_modelo(n, n["marcados"], pontos[a], limiar),
+        "qwen conferido": lambda n, a: do_qwen(n, registros[a], pontos[a], limiar),
+        "modelo, conceitos anotados": lambda n, a: do_modelo(n, n["anotados"], pontos_anotados[a], limiar)}
+    return {nome: {n["arquivo"]: ligar(n, n["arquivo"]) for n in teste} for nome, ligar in formas.items()}
+
+
+CABECALHO_DAS_MEDIDAS = (f"{'ligações/nota':>14s}{'anotadas achadas':>18s}{'(exata)':>9s}{'batem c/ anotações':>20s}"
+                         f"{'negações':>10s}{'trata/nota':>12s}")
+
+
+def colunas_das_medidas(m, recorte):
+    """As medidas de uma forma, nas colunas do cabeçalho. recorte: todas as ligações ou só as entre conceitos."""
+    pct, r = piloto.pct, m[recorte]
+    batem = None if r["relacoes_novas"] is None else 1 - r["relacoes_novas"]
+    return (f"{r['relacoes_por_nota']:14.1f}{pct(r['relacoes_anotadas_achadas_parcial']):>18s}"
+            f"{pct(r['relacoes_anotadas_achadas_exata']):>9s}{pct(batem):>20s}{pct(r['negacoes_achadas_parcial']):>10s}"
+            f"{m['trata_por_nota']:12.1f}")
+
+
+def imprimir_medidas(medidas, n_notas):
+    for recorte, titulo in (("todas", "todas as ligações"),
+                            ("entre conceitos", "só entre conceitos (sem valor, dose e tempo)")):
+        print(f"\n== {n_notas} notas de teste, {titulo}")
+        print(f"   {'forma':28s}{CABECALHO_DAS_MEDIDAS}")
+        for forma, m in medidas.items():
+            print(f"   {forma:28s}{colunas_das_medidas(m, recorte)}")
+
+
 def main():
     argumentos = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     argumentos.add_argument("--treino", type=int, default=200, help="notas de treino (das partes 2 a 5)")
@@ -358,63 +416,33 @@ def main():
     argumentos.add_argument("--teste", type=int, default=50, help="notas de teste (da parte 1)")
     args = argumentos.parse_args()
     sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
-    import torch
     import transformers
 
     transformers.logging.set_verbosity_error()
-    tokenizador = transformers.AutoTokenizer.from_pretrained(ner.MODELO_BASE)
-    do_piloto = {os.path.basename(a) for a in ner.divisao()[2]}
-    partes = [[a for a in p if os.path.basename(a) not in do_piloto] for p in grafo.partes()]
-    resto = random.Random(SEMENTE).sample(sorted(a for p in partes[1:] for a in p), args.treino + args.validacao)
-    with open(grafo.arquivo_conceitos(1), encoding="utf-8") as f:
-        itens = {n["arquivo"]: n for n in json.load(f)["notas"]}
-    registros = grafo.registros_de_relacoes()
-    teste_arquivos = sorted(random.Random(SEMENTE).sample(partes[0], args.teste))
-    comeco = time.time()
-    treino = [preparar(tokenizador, a) for a in sorted(resto[:args.treino])]
-    validacao = [preparar(tokenizador, a) for a in sorted(resto[args.treino:])]
-    teste = [preparar(tokenizador, a, itens[os.path.basename(a)]) for a in teste_arquivos]
-    for n in teste:
-        n["nota"], n["relacoes_entre_conceitos"] = piloto.ler_nota(n["caminho"]), relacoes_entre_conceitos(n["caminho"])
+    tokenizador, comeco = transformers.AutoTokenizer.from_pretrained(ner.MODELO_BASE), time.time()
+    treino, validacao, teste = sortear_notas(args, tokenizador)
     print(f"{len(treino)} notas de treino, {len(validacao)} de validação, {len(teste)} de teste;"
           f" preparadas em {time.time() - comeco:.0f} s")
 
-    modelo, limiar, historico = treinar(torch, transformers, tokenizador, treino, validacao)
-    pontos = {n["arquivo"]: pontuar(torch, modelo, tokenizador, n, n["marcados"]) for n in teste}
-    pontos_anotados = {n["arquivo"]: pontuar(torch, modelo, tokenizador, n, n["anotados"]) for n in teste}
-    formas = {
-        "qwen (5d)": {n["arquivo"]: do_qwen(n, registros[n["arquivo"]]) for n in teste},
-        "vizinhos": {n["arquivo"]: dos_vizinhos(n) for n in teste},
-        "modelo treinado": {n["arquivo"]: do_modelo(n, n["marcados"], pontos[n["arquivo"]], limiar) for n in teste},
-        "qwen conferido": {n["arquivo"]: do_qwen(n, registros[n["arquivo"]], pontos[n["arquivo"]], limiar)
-                           for n in teste},
-        "modelo, conceitos anotados": {n["arquivo"]: do_modelo(n, n["anotados"], pontos_anotados[n["arquivo"]], limiar)
-                                       for n in teste}}
+    modelo, limiar, historico = treinar(tokenizador, treino, validacao)
+    pontos = {n["arquivo"]: pontuar(modelo, tokenizador, n, n["marcados"]) for n in teste}
+    pontos_anotados = {n["arquivo"]: pontuar(modelo, tokenizador, n, n["anotados"]) for n in teste}
+    formas = ligar_de_cada_forma(teste, pontos, pontos_anotados, limiar)
     medidas = {nome: medir(teste, relacoes) for nome, relacoes in formas.items()}
-    teste_pares = medidas_dos_pares({n["arquivo"]: aceitas(pontos_anotados[n["arquivo"]], limiar) for n in teste},
-                                    {n["arquivo"]: n["relacoes"] for n in teste})
+    dos_pares = medidas_dos_pares({n["arquivo"]: aceitas(pontos_anotados[n["arquivo"]], limiar) for n in teste},
+                                  {n["arquivo"]: n["relacoes"] for n in teste})
     grafo.salvar({"protocolo": {"notas_treino": [n["arquivo"] for n in treino],
                                 "notas_validacao": [n["arquivo"] for n in validacao],
                                 "notas_teste": [n["arquivo"] for n in teste], "distancia_maxima": DISTANCIA_MAXIMA,
                                 "limiar": limiar, "minutos": round((time.time() - comeco) / 60, 1)},
-                  "historico": historico, "teste_com_conceitos_anotados": teste_pares, "medidas": medidas,
+                  "historico": historico, "teste_com_conceitos_anotados": dos_pares, "medidas": medidas,
                   "relacoes": {nome: relacoes for nome, relacoes in formas.items() if nome != "qwen (5d)"}}, SAIDA_JSON)
 
     pct = piloto.pct
-    print(f"\n   modelo treinado, conceitos anotados, pares com a classe certa: precisão {pct(teste_pares['precisao'])},"
-          f" revocação {pct(teste_pares['revocacao'])}, F1 {pct(teste_pares['f1'])} (limiar {limiar})")
-    for nome in ("todas", "entre conceitos"):
-        titulo = "todas as ligações" if nome == "todas" else "só entre conceitos (sem valor, dose e tempo)"
-        print(f"\n== {len(teste)} notas de teste, {titulo}")
-        print(f"   {'forma':28s}{'ligações/nota':>14s}{'anotadas achadas':>18s}{'(exata)':>9s}"
-              f"{'batem c/ anotações':>20s}{'negações':>10s}{'trata/nota':>12s}")
-        for forma, m in medidas.items():
-            r = m[nome]
-            print(f"   {forma:28s}{r['relacoes_por_nota']:14.1f}{pct(r['relacoes_anotadas_achadas_parcial']):>18s}"
-                  f"{pct(r['relacoes_anotadas_achadas_exata']):>9s}"
-                  f"{pct(None if r['relacoes_novas'] is None else 1 - r['relacoes_novas']):>20s}"
-                  f"{pct(r['negacoes_achadas_parcial']):>10s}{m['trata_por_nota']:12.1f}")
-    print(f"\nMedidas em {os.path.relpath(SAIDA_JSON, RAIZ)} ({(time.time() - comeco) / 60:.0f} min)")
+    print(f"\n   modelo treinado, conceitos anotados, pares com a classe certa: precisão {pct(dos_pares['precisao'])},"
+          f" revocação {pct(dos_pares['revocacao'])}, F1 {pct(dos_pares['f1'])} (limiar {limiar})")
+    imprimir_medidas(medidas, len(teste))
+    print(f"\nMedidas em {relativo(SAIDA_JSON)} ({(time.time() - comeco) / 60:.0f} min)")
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ import numpy as np
 from neo4j import GraphDatabase
 
 from config import NEO4J_PASSWORD, NEO4J_URI, NEO4J_USER
+from src.embeddings import GRAPH_NAME, create_projection, projection_exists
 
 LABELS = {
     "total_nos": "Total de nós (conceitos únicos)",
@@ -31,7 +32,6 @@ class GraphStatsAnalyzer:
 
     def __init__(self, uri, user, password):
         self.driver = GraphDatabase.driver(uri, auth=(user, password))
-        self.graph_name = "clinical_projection"
 
     def close(self):
         self.driver.close()
@@ -48,39 +48,15 @@ class GraphStatsAnalyzer:
 
     def compute_stats(self):
         with self.driver.session() as session:
-            self._ensure_projection(session)
-
-            stats = {}
-            stats["total_nos"] = self._count_nodes(session)
-            stats["total_arestas"] = self._count_relationships(session)
-            stats["nos_isolados"] = self._count_isolated_nodes(session)
-            stats.update(self._weakly_connected_components(session))
-            stats.update(self._degree_distribution(session))
-            return stats
-
-    def _ensure_projection(self, session):
-        """Reaproveita a projeção criada por main.py ou cria outra igual."""
-        existing = [
-            record["graphName"]
-            for record in session.run("CALL gds.graph.list() YIELD graphName RETURN graphName")
-        ]
-
-        if self.graph_name in existing:
-            return
-
-        query = """
-        CALL gds.graph.project(
-          $graph_name,
-          'Entidade',
-          {
-            CONECTA_A: {
-              type: 'CONECTA_A',
-              orientation: 'UNDIRECTED'
+            if not projection_exists(session):  # main.py já deixa a projeção pronta
+                create_projection(session)
+            return {
+                "total_nos": self._count_nodes(session),
+                "total_arestas": self._count_relationships(session),
+                "nos_isolados": self._count_isolated_nodes(session),
+                **self._weakly_connected_components(session),
+                **self._degree_distribution(session),
             }
-          }
-        )
-        """
-        session.run(query, graph_name=self.graph_name)
 
     def _count_nodes(self, session):
         return session.run("MATCH (n:Entidade) RETURN count(n) AS total").single()["total"]
@@ -99,7 +75,7 @@ class GraphStatsAnalyzer:
         RETURN componentId, count(*) AS tamanho
         ORDER BY tamanho DESC
         """
-        result = session.run(query, graph_name=self.graph_name)
+        result = session.run(query, graph_name=GRAPH_NAME)
         tamanhos = [record["tamanho"] for record in result]
 
         if not tamanhos:
@@ -118,7 +94,7 @@ class GraphStatsAnalyzer:
         YIELD nodeId, score
         RETURN score AS grau
         """
-        result = session.run(query, graph_name=self.graph_name)
+        result = session.run(query, graph_name=GRAPH_NAME)
         graus = np.array([record["grau"] for record in result], dtype=float)
 
         if graus.size == 0:

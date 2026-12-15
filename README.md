@@ -89,6 +89,8 @@ Os experimentos e as análises rodam a partir da raiz do repositório. O início
 | `08b_prontuarios_novos.py` | Dois prontuários pelo fluxo inteiro | 3.8.2, 4.4.2 |
 | `09_outros_usos_dos_vetores.py` | Categoria, duplicatas e ligações suspeitas | 3.8.4, 4.4.4 |
 
+`comum.py` reúne as funções usadas por mais de um experimento.
+
 ## Análises
 
 Mostram, ao lado de cada valor calculado, o número que está na monografia.

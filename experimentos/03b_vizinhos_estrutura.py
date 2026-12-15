@@ -9,32 +9,22 @@ Saída: results/experimento3b_vizinhos_estrutura.json
 Uso (ambiente conda): python experimentos/03b_vizinhos_estrutura.py
 """
 import collections
-import glob
-import importlib.util
 import os
-import re
 import statistics
 import sys
 
 import numpy as np
 from pykeen.triples import TriplesFactory
 
-RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from comum import RAIZ, carregar, relativo, salvar_json
+
 PASTA_VETORES = os.path.join(RAIZ, "results", "experimento1_ampliado_vetores")
 SAIDA_JSON = os.path.join(RAIZ, "results", "experimento3b_vizinhos_estrutura.json")
 GRUPOS = ("equivalentes", "ligadas entre si", "ligação em comum", "outras")
 
-
-def carregar(nome, arquivo):
-    spec = importlib.util.spec_from_file_location(nome, os.path.join(RAIZ, "experimentos", arquivo))
-    modulo = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(modulo)
-    return modulo
-
-
 # Triplas, divisão e preparação dos vetores: as mesmas dos experimentos 1 e 3
-retreino = carregar("retreino", "01_retreino_kge.py")
-agrupamento = carregar("agrupamento", "03_agrupamento.py")
+retreino = carregar("01_retreino_kge.py")
+agrupamento = carregar("03_agrupamento.py")
 
 
 def estrutura(treino):
@@ -70,6 +60,43 @@ def grupo(a, b, ligacoes, vizinhos):
     return "outras"
 
 
+def medir_execucao(semente, arquivo, treino, ligacoes, vizinhos):
+    """A fração das entidades e a mediana da similaridade em cada grupo de pares."""
+    conteudo = np.load(arquivo)
+    entidades = np.array([treino.entity_to_id[rotulo] for rotulo in conteudo["ids"]])
+    indices, maiores = mais_proximo(agrupamento.preparar(conteudo["vetores"]))
+    grupos = np.array([grupo(entidades[i], entidades[j], ligacoes, vizinhos) for i, j in enumerate(indices)])
+    execucao = {"semente": semente, "mediana": float(np.median(maiores))}
+    for g in GRUPOS:
+        no_grupo = maiores[grupos == g]
+        execucao[g] = {"fracao": float(len(no_grupo) / treino.num_entities),
+                       "mediana": float(np.median(no_grupo)) if len(no_grupo) else None}
+    return execucao
+
+
+def resumir(execucoes):
+    """A média das sementes em cada grupo."""
+    resumo = {"sementes": len(execucoes), "mediana": statistics.fmean(e["mediana"] for e in execucoes)}
+    for g in GRUPOS:
+        medianas = [e[g]["mediana"] for e in execucoes if e[g]["mediana"] is not None]
+        resumo[g] = {"fracao": statistics.fmean(e[g]["fracao"] for e in execucoes),
+                     "mediana": statistics.fmean(medianas) if medianas else None}
+    return resumo
+
+
+def imprimir(modelos):
+    print("\n== A que grupo pertence o vizinho mais próximo: % das entidades (mediana da similaridade no grupo)")
+    print("   média entre as sementes")
+    print(f"   {'':11s}" + "".join(f"{g:>22s}" for g in GRUPOS) + f"{'todas':>10s}")
+    for modelo, m in modelos.items():
+        celulas = []
+        for g in GRUPOS:
+            mediana = m["resumo"][g]["mediana"]
+            mostrada = "  -  " if mediana is None else f"{mediana:.3f}"
+            celulas.append(f"{100 * m['resumo'][g]['fracao']:5.1f}% ({mostrada})")
+        print(f"   {modelo:11s}" + "".join(f"{c:>22s}" for c in celulas) + f"{m['resumo']['mediana']:10.3f}")
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
     fabrica = TriplesFactory.from_labeled_triples(triples=retreino.ler_triplas(retreino.PASTA_XML))
@@ -82,41 +109,14 @@ def main():
     print(f"Grafo de treino: {n} entidades; {100 * uma_ligacao:.1f}% com uma única ligação;"
           f" {100 * com_equivalente:.1f}% têm pelo menos uma outra entidade com exatamente as mesmas ligações")
 
-    arquivos = sorted(glob.glob(os.path.join(PASTA_VETORES, "*_semente*.npz")))
-    if not arquivos:
-        sys.exit(f"Nenhum vetor encontrado em {PASTA_VETORES}. Rode antes o experimento 1 (grade ampliada).")
-    dados = {"entidades": n, "fracao_uma_ligacao": uma_ligacao, "fracao_com_equivalente": com_equivalente,
-             "modelos": {}}
-    por_modelo = collections.defaultdict(list)
-    for arquivo in arquivos:
-        modelo, semente = re.match(r"(.+)_semente(\d+)\.npz$", os.path.basename(arquivo)).groups()
-        conteudo = np.load(arquivo)
-        entidades = np.array([treino.entity_to_id[rotulo] for rotulo in conteudo["ids"]])
-        indices, maiores = mais_proximo(agrupamento.preparar(conteudo["vetores"]))
-        grupos = np.array([grupo(entidades[i], entidades[j], ligacoes, vizinhos) for i, j in enumerate(indices)])
-        execucao = {"semente": int(semente), "mediana": float(np.median(maiores))}
-        for g in GRUPOS:
-            no_grupo = maiores[grupos == g]
-            execucao[g] = {"fracao": float(len(no_grupo) / n),
-                           "mediana": float(np.median(no_grupo)) if len(no_grupo) else None}
-        por_modelo[modelo].append(execucao)
-
-    print("\n== A que grupo pertence o vizinho mais próximo: % das entidades (mediana da similaridade no grupo)")
-    print("   média entre as sementes")
-    print(f"   {'':11s}" + "".join(f"{g:>22s}" for g in GRUPOS) + f"{'todas':>10s}")
-    for modelo, execucoes in por_modelo.items():
-        resumo = {"sementes": len(execucoes), "mediana": statistics.fmean(e["mediana"] for e in execucoes)}
-        celulas = []
-        for g in GRUPOS:
-            fracao = statistics.fmean(e[g]["fracao"] for e in execucoes)
-            medianas = [e[g]["mediana"] for e in execucoes if e[g]["mediana"] is not None]
-            mediana = statistics.fmean(medianas) if medianas else None
-            resumo[g] = {"fracao": fracao, "mediana": mediana}
-            celulas.append(f"{100 * fracao:5.1f}% ({'  -  ' if mediana is None else f'{mediana:.3f}'})")
-        dados["modelos"][modelo] = {"resumo": resumo, "execucoes": execucoes}
-        print(f"   {modelo:11s}" + "".join(f"{c:>22s}" for c in celulas) + f"{resumo['mediana']:10.3f}")
-    retreino.salvar_json(dados, SAIDA_JSON)
-    print(f"\nResultados em {os.path.relpath(SAIDA_JSON, RAIZ)}")
+    modelos = {}
+    for modelo, arquivos in agrupamento.vetores_por_modelo(PASTA_VETORES).items():
+        execucoes = [medir_execucao(semente, arquivo, treino, ligacoes, vizinhos) for semente, arquivo in arquivos]
+        modelos[modelo] = {"resumo": resumir(execucoes), "execucoes": execucoes}
+    imprimir(modelos)
+    salvar_json({"entidades": n, "fracao_uma_ligacao": uma_ligacao, "fracao_com_equivalente": com_equivalente,
+                 "modelos": modelos}, SAIDA_JSON)
+    print(f"\nResultados em {relativo(SAIDA_JSON)}")
 
 
 if __name__ == "__main__":

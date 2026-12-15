@@ -1,8 +1,8 @@
 """
 Carrega no Neo4j o grafo do experimento 5g, para consulta no Neo4j Browser.
 
-Cada conceito vira um nó com o grupo como rótulo (Doenca, Medicamento, SinalSintoma...) e grafo = "5g"; cada ligação traz
-completo = true ou filtrado = true, conforme o grafo em que está. Os nós :Entidade, do grafo das anotações, não são
+Cada conceito vira um nó com o grupo como rótulo (Doenca, Medicamento, SinalSintoma...) e grafo = "5g"; cada ligação
+traz completo = true ou filtrado = true, conforme o grafo em que está. Os nós :Entidade, do grafo das anotações, não são
 alterados. Cada carga substitui a anterior.
 
 Uso (com o usuário e a senha do .env):
@@ -16,11 +16,13 @@ import base64
 import collections
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
 
-RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from comum import RAIZ, ler_json, relativo
+
 PASTA = os.path.join(RAIZ, "results", "experimento5g")
 GRAFO = "5g"  # a marca dos nós e das ligações deste grafo no banco
 LOTE = 1000  # nós ou ligações por pedido ao Neo4j
@@ -39,26 +41,28 @@ def rotulo(categoria):
     return "".join(p.capitalize() for p in categoria.split("_"))  # sinal_sintoma -> SinalSintoma
 
 
-def ler_grafo(pasta):
-    """Os nós (por rótulo) e as ligações (por tipo) dos grafos completo e filtrado da pasta, com as duas marcas."""
-    def triplas(nome):
-        with open(os.path.join(pasta, nome), encoding="utf-8") as f:
-            return [tuple(linha.rstrip("\n").split("\t")) for linha in f if linha.strip()]
+def ler_triplas(caminho):
+    with open(caminho, encoding="utf-8") as f:
+        return [tuple(linha.rstrip("\n").split("\t")) for linha in f if linha.strip()]
 
+
+def ler_grafo(pasta):
+    """Os nós (por rótulo) e as ligações (por tipo) dos grafos completo e filtrado da pasta, com as duas marcas, e
+    quantos nós não estão no entidades.json."""
     if not os.path.exists(os.path.join(pasta, "grafo_completo.tsv")):
-        sys.exit(f"Não há grafo em {os.path.relpath(pasta, RAIZ)}: rode antes a parte montar do 05g.")
-    with open(os.path.join(pasta, "entidades.json"), encoding="utf-8") as f:
-        entidades = json.load(f)
-    completo, filtrado = triplas("grafo_completo.tsv"), triplas("grafo_filtrado.tsv")
+        sys.exit(f"Não há grafo em {relativo(pasta)}: rode antes a parte montar do 05g.")
+    entidades = ler_json(os.path.join(pasta, "entidades.json"))
+    completo, filtrado = (ler_triplas(os.path.join(pasta, f"grafo_{nome}.tsv")) for nome in ("completo", "filtrado"))
     todas, completo, filtrado = list(dict.fromkeys(completo + filtrado)), set(completo), set(filtrado)
     nos, sem_dados = collections.defaultdict(list), 0
     for chave in dict.fromkeys(e for o, _, d in todas for e in (o, d)):
         texto, categoria = chave.rsplit("|", 1)
-        e = entidades.get(chave)
-        sem_dados += e is None
-        no = {"id": chave, "name": e["texto"] if e else texto, "categoria": categoria, "grafo": GRAFO}
-        if e:
-            no.update(ocorrencias=e["ocorrencias"], notas=e["notas"])
+        no = {"id": chave, "name": texto, "categoria": categoria, "grafo": GRAFO}
+        if chave in entidades:
+            e = entidades[chave]
+            no.update(name=e["texto"], ocorrencias=e["ocorrencias"], notas=e["notas"])
+        else:
+            sem_dados += 1
         nos[rotulo(categoria)].append(no)
     ligacoes = collections.defaultdict(list)
     for o, tipo, d in todas:
@@ -67,23 +71,24 @@ def ler_grafo(pasta):
     return nos, ligacoes, sem_dados
 
 
+def ler_env(caminho):
+    """As variáveis de um .env: linhas CHAVE=valor, com ou sem export e aspas."""
+    variaveis = {}
+    with open(caminho, encoding="utf-8") as f:
+        for linha in f:
+            m = re.match(r"\s*(?:export\s+)?(\w+)\s*=(.*)", linha)
+            if m:
+                valor = m[2].strip()
+                entre_aspas = len(valor) > 1 and valor[0] == valor[-1] and valor[0] in "'\""
+                variaveis[m[1]] = valor[1:-1] if entre_aspas else valor
+    return variaveis
+
+
 def credenciais():
     """Usuário e senha do Neo4j: do ambiente ou, se não estiverem lá, do .env da raiz (como faz o config.py)."""
-    usuario, senha = os.environ.get("NEO4J_USER"), os.environ.get("NEO4J_PASSWORD")
     caminho = os.path.join(RAIZ, ".env")
-    if not (usuario and senha) and os.path.exists(caminho):
-        with open(caminho, encoding="utf-8") as f:
-            for linha in f:
-                linha = linha.strip()
-                if linha.startswith("export "):
-                    linha = linha[len("export "):]
-                if linha and not linha.startswith("#") and "=" in linha:
-                    chave, valor = (s.strip() for s in linha.split("=", 1))
-                    valor = valor[1:-1] if len(valor) > 1 and valor[0] == valor[-1] and valor[0] in "'\"" else valor
-                    if chave == "NEO4J_USER" and not usuario:
-                        usuario = valor
-                    elif chave == "NEO4J_PASSWORD" and not senha:
-                        senha = valor
+    do_arquivo = ler_env(caminho) if os.path.exists(caminho) else {}
+    usuario, senha = (os.environ.get(k) or do_arquivo.get(k) for k in ("NEO4J_USER", "NEO4J_PASSWORD"))
     if not senha:
         sys.exit("NEO4J_PASSWORD não definida: preencha a senha do seu Neo4j no .env da raiz (veja .env.example).")
     return usuario or "neo4j", senha
@@ -103,8 +108,8 @@ class Neo4j:
         modelo = descoberta.get("transaction", http.rstrip("/") + "/db/{databaseName}/tx")
         self.url = modelo.replace("{databaseName}", banco) + "/commit"
         # elementId() existe a partir do Neo4j 5 (as versões de 2025 em diante são numeradas pelo ano)
-        self.funcao_id = "elementId" if self.versao.split(".")[0].isdigit() and int(self.versao.split(".")[0]) >= 5 \
-            else "id"
+        principal = self.versao.split(".")[0]
+        self.funcao_id = "elementId" if principal.isdigit() and int(principal) >= 5 else "id"
         usuario, senha = credenciais()
         self.cabecalhos = {"Content-Type": "application/json", "Accept": "application/json;charset=UTF-8",
                            "Authorization": "Basic " + base64.b64encode(f"{usuario}:{senha}".encode()).decode()}
@@ -130,10 +135,10 @@ def apagar(banco):
     """Tira do banco os nós do 5g e as ligações deles, aos poucos; os nós :Entidade nunca entram."""
     total = 0
     while True:
-        apagados = banco.rodar("MATCH (n) WHERE n.grafo = $grafo AND NOT n:Entidade WITH n LIMIT $lote"
-                               " DETACH DELETE n RETURN count(*) AS apagados", grafo=GRAFO, lote=5 * LOTE)[0]["apagados"]
-        total += apagados
-        if not apagados:
+        resposta = banco.rodar("MATCH (n) WHERE n.grafo = $grafo AND NOT n:Entidade WITH n LIMIT $lote"
+                               " DETACH DELETE n RETURN count(*) AS apagados", grafo=GRAFO, lote=5 * LOTE)
+        total += resposta[0]["apagados"]
+        if not resposta[0]["apagados"]:
             return total
 
 
@@ -146,8 +151,8 @@ def carregar_no_banco(banco, nos, ligacoes):
             ids.update((linha["id"], linha["eid"]) for linha in linhas)
     for tipo, lista in sorted(ligacoes.items()):
         for i in range(0, len(lista), LOTE):
-            lote = [{"a": ids[l["origem"]], "b": ids[l["destino"]], "completo": l["completo"], "filtrado": l["filtrado"]}
-                    for l in lista[i:i + LOTE]]
+            lote = [{"a": ids[l["origem"]], "b": ids[l["destino"]], "completo": l["completo"],
+                     "filtrado": l["filtrado"]} for l in lista[i:i + LOTE]]
             banco.rodar(f"UNWIND $ligacoes AS l MATCH (a) WHERE {fid}(a) = l.a MATCH (b) WHERE {fid}(b) = l.b"
                         f" CREATE (a)-[r:`{tipo}`]->(b) SET r.completo = l.completo, r.filtrado = l.filtrado,"
                         f" r.grafo = $grafo", ligacoes=lote, grafo=GRAFO)
@@ -160,6 +165,35 @@ def contar_no_banco(banco):
                            " sum(CASE WHEN r.completo THEN 1 ELSE 0 END) AS completo,"
                            " sum(CASE WHEN r.filtrado THEN 1 ELSE 0 END) AS filtrado", grafo=GRAFO)[0]
     return nos, ligacoes["completo"], ligacoes["filtrado"]
+
+
+def contar_nos_arquivos(nos, ligacoes):
+    """As mesmas contagens de contar_no_banco, nos arquivos."""
+    todas = [l for lista in ligacoes.values() for l in lista]
+    return sum(map(len, nos.values())), sum(l["completo"] for l in todas), sum(l["filtrado"] for l in todas)
+
+
+def descrever(pasta, nos, ligacoes, sem_dados):
+    n_nos, completo, filtrado = contar_nos_arquivos(nos, ligacoes)
+    so_filtrado = sum(not l["completo"] for lista in ligacoes.values() for l in lista)
+    print(f"Grafo em {relativo(pasta)}: {n_nos} conceitos, {completo} ligações no"
+          f" completo e {filtrado} no filtrado ({so_filtrado} delas desviradas pelo filtro)")
+    print("   conceitos: " + ", ".join(f"{r} {len(l)}" for r, l in sorted(nos.items(), key=lambda x: -len(x[1]))))
+    por_tipo = {tipo: sum(l["completo"] for l in lista) for tipo, lista in ligacoes.items()}
+    print("   ligações do completo: " + ", ".join(f"{t} {n}" for t, n in sorted(por_tipo.items(), key=lambda x: -x[1])))
+    if sem_dados:
+        print(f"   {sem_dados} conceitos das ligações não estão no entidades.json (entram só com o texto da chave)")
+
+
+def carregar_e_conferir(banco, nos, ligacoes):
+    print(f"   {apagar(banco)} nós de uma carga anterior do 5g apagados")
+    carregar_no_banco(banco, nos, ligacoes)
+    no_banco, nos_arquivos = contar_no_banco(banco), contar_nos_arquivos(nos, ligacoes)
+    if no_banco == nos_arquivos:
+        print(f"   carregado e conferido: o banco tem os {nos_arquivos[0]} conceitos e as ligações dos arquivos")
+    else:
+        print(f"   ATENÇÃO: o banco ficou com {no_banco[0]} conceitos, {no_banco[1]} ligações no completo e"
+              f" {no_banco[2]} no filtrado, e os arquivos têm {nos_arquivos[0]}, {nos_arquivos[1]} e {nos_arquivos[2]}")
 
 
 def main():
@@ -179,30 +213,13 @@ def main():
 
     pasta = os.path.join(PASTA, args.pasta)
     nos, ligacoes, sem_dados = ler_grafo(pasta)
-    todas = [l for lista in ligacoes.values() for l in lista]
-    nos_arquivos = (sum(map(len, nos.values())), sum(l["completo"] for l in todas), sum(l["filtrado"] for l in todas))
-    so_filtrado = sum(not l["completo"] for l in todas)
-    print(f"Grafo em {os.path.relpath(pasta, RAIZ)}: {nos_arquivos[0]} conceitos, {nos_arquivos[1]} ligações no"
-          f" completo e {nos_arquivos[2]} no filtrado ({so_filtrado} delas desviradas pelo filtro)")
-    print("   conceitos: " + ", ".join(f"{r} {len(l)}" for r, l in sorted(nos.items(), key=lambda x: -len(x[1]))))
-    print("   ligações do completo: " + ", ".join(
-        f"{t} {n}" for t, n in sorted(((t, sum(l["completo"] for l in lista)) for t, lista in ligacoes.items()),
-                                      key=lambda x: -x[1])))
-    if sem_dados:
-        print(f"   {sem_dados} conceitos das ligações não estão no entidades.json (entram só com o texto da chave)")
+    descrever(pasta, nos, ligacoes, sem_dados)
     if args.testar:
         return
 
     banco = Neo4j(args.http, args.banco)
     print(f"Neo4j {banco.versao} ({banco.edicao}), banco {args.banco}")
-    print(f"   {apagar(banco)} nós de uma carga anterior do 5g apagados")
-    carregar_no_banco(banco, nos, ligacoes)
-    no_banco = contar_no_banco(banco)
-    if no_banco == nos_arquivos:
-        print(f"   carregado e conferido: o banco tem os {nos_arquivos[0]} conceitos e as ligações dos arquivos")
-    else:
-        print(f"   ATENÇÃO: o banco ficou com {no_banco[0]} conceitos, {no_banco[1]} ligações no completo e"
-              f" {no_banco[2]} no filtrado, e os arquivos têm {nos_arquivos[0]}, {nos_arquivos[1]} e {nos_arquivos[2]}")
+    carregar_e_conferir(banco, nos, ligacoes)
     print(f"\nPara ver: abra {args.http}/browser/, entre com o seu usuário e senha e cole uma destas consultas:")
     for o_que, consulta in CONSULTAS:
         print(f"   {o_que}:\n      {consulta}")

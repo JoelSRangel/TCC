@@ -15,20 +15,15 @@ Uso (ambiente conda, depois do experimento 8 com as duas bases):
 """
 import argparse
 import collections
-import importlib.util
-import json
 import math
 import os
 import statistics
-import sys
 import time
-import warnings
 
 import numpy as np
 import torch
 from pykeen.triples import TriplesFactory
 from scipy import sparse
-from scipy.stats import rankdata
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import f1_score
 from sklearn.model_selection import StratifiedKFold
@@ -36,7 +31,8 @@ from sklearn.neighbors import KNeighborsClassifier
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from comum import RAIZ, carregar, ler_json, preparar_terminal, relativo, salvar_json
+
 SAIDA_JSON = os.path.join(RAIZ, "results", "experimento9_resultados.json")
 DOBRAS = 5
 CLASSIFICADORES = ("regressão", "10 mais parecidos")
@@ -47,32 +43,19 @@ POSICOES = (1, 10)
 KGE = ("TransE", "ComplEx", "RotatE")
 LOTE = 256
 
-
-def carregar(nome, arquivo):
-    spec = importlib.util.spec_from_file_location(nome, os.path.join(RAIZ, "experimentos", arquivo))
-    modulo = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(modulo)
-    return modulo
-
-
 # Grafos, modelos salvos e gabarito: os do experimento 8; preparação dos vetores: a do experimento 3
-atualizacao = carregar("atualizacao", "08_atualizacao_do_grafo.py")
-agrupamento = carregar("agrupamento", "03_agrupamento.py")
+atualizacao = carregar("08_atualizacao_do_grafo.py")
+agrupamento = carregar("03_agrupamento.py")
 sugestao, retreino, texto_da = atualizacao.sugestao, atualizacao.retreino, atualizacao.texto_da
 BASES, TECNICAS, REAMOSTRAS = atualizacao.BASES, atualizacao.TECNICAS, atualizacao.REAMOSTRAS
 
 
 # Os grafos e os modelos de cada rodada
 def grafo_da_rodada(k, notas, por_nota):
-    """As ligações do grafo da rodada k (as das notas das outras 4 partes), as entidades em ordem e os vizinhos."""
+    """As ligações do grafo da rodada k (as das notas das outras 4 partes), as entidades em ordem, o índice de cada uma
+    e os vizinhos."""
     triplas = set().union(*(t for a, t in por_nota.items() if notas[a]["parte"] != k))
-    entidades = sorted({x for o, _, d in triplas for x in (o, d)})
-    indice = {e: i for i, e in enumerate(entidades)}
-    vizinhos = [set() for _ in entidades]
-    for o, _, d in triplas:
-        vizinhos[indice[o]].add(indice[d])
-        vizinhos[indice[d]].add(indice[o])
-    return triplas, entidades, indice, vizinhos
+    return triplas, *sugestao.vizinhanca(triplas)
 
 
 def modelo_salvo(base, tecnica, k, entidades):
@@ -83,7 +66,7 @@ def modelo_salvo(base, tecnica, k, entidades):
         dados = np.load(os.path.join(pasta, f"Node2Vec_parte{k}.npz"))
         ids, vetores, modelo, mapas = [str(e) for e in dados["ids"]], dados["vetores"], None, None
     else:
-        mapas = sugestao.ler_json(os.path.join(pasta, f"{tecnica}_parte{k}_mapas.json"))
+        mapas = ler_json(os.path.join(pasta, f"{tecnica}_parte{k}_mapas.json"))
         modelo = torch.load(os.path.join(pasta, f"{tecnica}_parte{k}.pt"), weights_only=False)
         modelo.eval()
         ids = sorted(mapas["entidades"], key=mapas["entidades"].get)
@@ -155,7 +138,8 @@ def categoria_na_rodada(base, k, triplas, entidades, indice, vizinhos):
     linhas, tipos, outros = ligacoes_de_cada_entidade(triplas, indice, relacoes)
     n, uns = len(entidades), np.ones(len(linhas))
     lista = sparse.csr_matrix((uns, (linhas, tipos * n + outros)), shape=(n, 2 * len(relacoes) * n))
-    lista = lista[:, np.flatnonzero(np.asarray(lista.sum(axis=0)).ravel() >= 2)]  # vizinho de um conceito só não ensina nada
+    # vizinho de um conceito só não ensina nada
+    lista = lista[:, np.flatnonzero(np.asarray(lista.sum(axis=0)).ravel() >= 2)]
 
     def grupos_dos_vizinhos(escondidos):
         visiveis = y_todas.copy()
@@ -189,41 +173,49 @@ def categoria_na_rodada(base, k, triplas, entidades, indice, vizinhos):
 
 
 # Duplicatas
-def duplicatas_na_rodada(base, k, entidades, vizinhos):
+def achar_gemeas(entidades):
+    """{entidade: as outras com o mesmo texto}, pelos índices."""
     por_texto = collections.defaultdict(list)
     for i, e in enumerate(entidades):
         if texto_da(e):
             por_texto[texto_da(e)].append(i)
-    gemeas = {i: [j for j in grupo if j != i] for grupo in por_texto.values() if len(grupo) > 1 for i in grupo}
+    return {i: [j for j in grupo if j != i] for grupo in por_texto.values() if len(grupo) > 1 for i in grupo}
+
+
+def chance_ao_acaso(p, gemeas, outras):
+    """A chance de alguma das gêmeas cair entre as p primeiras de uma ordem ao acaso das outras entidades."""
+    return 1 - math.prod((outras - gemeas - j) / (outras - j) for j in range(p))
+
+
+def medidas_de_duplicatas(acertos, com_2):
+    """acertos: {p: para cada consulta, se a gêmea está entre as p primeiras, ou a chance disso}."""
+    return {**{f"entre as {p}": float(np.mean(a)) for p, a in acertos.items()},
+            **{f"entre as {p}, com 2 vizinhos ou mais": float(np.mean(a[com_2])) for p, a in acertos.items()}}
+
+
+def duplicatas_na_rodada(base, k, entidades, vizinhos):
+    gemeas, n = achar_gemeas(entidades), len(entidades)
     consultas = np.array(sorted(gemeas))
-    n = len(entidades)
+    com_2 = np.array([len(vizinhos[i]) >= 2 for i in consultas])
     e_gemea = np.zeros((len(consultas), n), dtype=bool)
     for linha, i in enumerate(consultas):
         e_gemea[linha, gemeas[i]] = True
-    com_2 = np.array([len(vizinhos[i]) >= 2 for i in consultas])
 
     def medir(pontos):
-        """A posição da gêmea mais bem colocada de cada consulta, com a própria entidade fora da lista."""
+        """Com a posição da gêmea mais bem colocada de cada consulta, e a própria entidade fora da lista."""
         pontos[np.arange(len(consultas)), consultas] = -np.inf
         melhor = np.where(e_gemea, pontos, -np.inf).max(axis=1)
         posicao = (pontos > melhor[:, None]).sum(axis=1) + 1
-        saida = {f"entre as {p}": float(np.mean(posicao <= p)) for p in POSICOES}
-        saida.update({f"entre as {p}, com 2 vizinhos ou mais": float(np.mean(posicao[com_2] <= p)) for p in POSICOES})
-        return saida
+        return medidas_de_duplicatas({p: posicao <= p for p in POSICOES}, com_2)
 
-    # Ao acaso: a chance de alguma das g gêmeas cair entre as p primeiras das n - 1 outras entidades
-    def ao_acaso(p, selecao):
-        return float(np.mean([1 - math.prod((n - 1 - len(gemeas[i]) - j) / (n - 1 - j) for j in range(p))
-                              for i in consultas[selecao]]))
-    todas = np.ones(len(consultas), dtype=bool)
-    saida = {"ao acaso": {**{f"entre as {p}": ao_acaso(p, todas) for p in POSICOES},
-                          **{f"entre as {p}, com 2 vizinhos ou mais": ao_acaso(p, com_2) for p in POSICOES}}}
-
+    saida = {"ao acaso": medidas_de_duplicatas(
+        {p: np.array([chance_ao_acaso(p, len(gemeas[i]), n - 1) for i in consultas]) for p in POSICOES}, com_2)}
     linhas = np.array([i for i, v in enumerate(vizinhos) for _ in v])
     colunas = np.array([j for v in vizinhos for j in v])
     adjacencia = sparse.csr_matrix((np.ones(len(linhas), dtype=np.float32), (linhas, colunas)), shape=(n, n))
     em_comum = (adjacencia[consultas] @ adjacencia.T).toarray()
-    saida["vizinhos em comum"] = medir(em_comum + 0.5 * np.random.default_rng(k).random(em_comum.shape, dtype=np.float32))
+    desempate = np.random.default_rng(k).random(em_comum.shape, dtype=np.float32)
+    saida["vizinhos em comum"] = medir(em_comum + 0.5 * desempate)
     for tecnica in TECNICAS:
         x = modelo_salvo(base, tecnica, k, entidades)[0]
         saida[tecnica] = medir(x[consultas] @ x.T)
@@ -231,32 +223,48 @@ def duplicatas_na_rodada(base, k, entidades, vizinhos):
 
 
 # Erros
+def notas_de_uma_ponta(pontuar, ids, ponta, conhecidos, n):
+    """Para cada ligação, a posição da ponta entre os n conceitos que o modelo ordena para o resto dela, fora os de
+    outras ligações conhecidas; 1 é o primeiro lugar."""
+    resto = np.delete(ids, ponta, axis=1)
+    pares, de_par = np.unique(resto, axis=0, return_inverse=True)
+    de_par = de_par.ravel()
+    ligacoes_do_par = np.split(np.argsort(de_par, kind="stable"), np.cumsum(np.bincount(de_par))[:-1])
+    saida = np.zeros(len(ids))
+    for inicio in range(0, len(pares), LOTE):
+        lote = pares[inicio:inicio + LOTE]
+        for par, pontos, daqui in zip(lote.tolist(), pontuar(torch.as_tensor(lote)).numpy(), ligacoes_do_par[inicio:]):
+            alvos = ids[daqui, ponta]
+            sabidos = np.fromiter(conhecidos[tuple(par)], dtype=int)
+            na_frente = ((pontos[None, :] > pontos[alvos][:, None]).sum(axis=1)
+                         - (pontos[sabidos][None, :] > pontos[alvos][:, None]).sum(axis=1))
+            saida[daqui] = 1 - na_frente / (n - len(sabidos) + np.isin(alvos, sabidos))
+    return saida
+
+
 def notas_filtradas(modelo, mapas, triplas, grafo):
-    """A nota de cada ligação: a posição do destino (para a origem e o tipo) e a da origem (para o tipo e o destino)
-    entre os conceitos que não são outras ligações conhecidas do grafo; vale a média das duas, e 1 é o primeiro lugar."""
+    """A nota de cada ligação: a média entre a posição do destino (para a origem e o tipo) e a da origem (para o tipo e
+    o destino)."""
     e, r = mapas["entidades"], mapas["relacoes"]
     destinos, origens = collections.defaultdict(set), collections.defaultdict(set)
     for o, t, d in grafo:
         destinos[(e[o], r[t])].add(e[d])
         origens[(r[t], e[d])].add(e[o])
     ids = np.array([(e[o], r[t], e[d]) for o, t, d in triplas])
-    saida, n = np.zeros(len(triplas)), len(e)
     with torch.no_grad():
-        for colunas, pontuar, alvo, conhecidos in (((0, 1), modelo.score_t, 2, destinos), ((1, 2), modelo.score_h, 0, origens)):
-            pares, de_par = np.unique(ids[:, colunas], axis=0, return_inverse=True)
-            de_par = de_par.ravel()
-            ordem = np.argsort(de_par, kind="stable")
-            limites = np.searchsorted(de_par[ordem], np.arange(len(pares) + 1))
-            for inicio in range(0, len(pares), LOTE):
-                pontos = pontuar(torch.as_tensor(pares[inicio:inicio + LOTE])).numpy()
-                for j in range(pontos.shape[0]):
-                    daqui = ordem[limites[inicio + j]:limites[inicio + j + 1]]
-                    s, alvos = pontos[j], ids[daqui, alvo]
-                    sabidos = np.fromiter(conhecidos[tuple(int(v) for v in pares[inicio + j])], dtype=int)
-                    na_frente = ((s[None, :] > s[alvos][:, None]).sum(axis=1)
-                                 - (s[sabidos][None, :] > s[alvos][:, None]).sum(axis=1))
-                    saida[daqui] += (1 - na_frente / (n - len(sabidos) + np.isin(alvos, sabidos))) / 2
-    return saida
+        return (notas_de_uma_ponta(modelo.score_t, ids, 2, destinos, len(e))
+                + notas_de_uma_ponta(modelo.score_h, ids, 0, origens, len(e))) / 2
+
+
+def juntar_itens(lista, por_metodo, propostas, certas, avaliadas):
+    """Uma linha para cada ligação da lista em cada nota avaliada: a nota, se bate com as anotações e o que cada método
+    diz dela."""
+    posicao = {t: i for i, t in enumerate(lista)}
+    itens = [(i, certas[a][t], posicao[t]) for i, a in avaliadas for t in sorted(propostas[a]) if t in posicao]
+    de_nota, certa, da_tripla = (np.array(coluna) for coluna in zip(*itens))
+    return {"de_nota": de_nota, "certa": certa, "ligacoes": len(lista),
+            "notas": {m: v[da_tripla] for m, v in por_metodo.items()},
+            "nota_maxima": {t: float(np.mean(por_metodo[t] >= 0.9999)) for t in KGE}}
 
 
 def erros_na_rodada(k, notas, propostas, certas, avaliadas):
@@ -265,110 +273,111 @@ def erros_na_rodada(k, notas, propostas, certas, avaliadas):
     triplas, entidades, indice, vizinhos = grafo_da_rodada(k, notas, propostas)
     fabrica = TriplesFactory.from_labeled_triples(triples=np.array(sorted(triplas), dtype=str))
     treino, separadas = fabrica.split([0.9, 0.1], random_state=retreino.SEMENTE_DIVISAO)  # a mesma divisão do treino
-    apoio = collections.Counter(t for a, ts in propostas.items() if notas[a]["parte"] != k for t in ts)
-    modelos = {}
-    for tecnica in KGE:
-        modelos[tecnica] = modelo_salvo("llm", tecnica, k, entidades)[1:]
-        assert modelos[tecnica][1]["entidades"] == treino.entity_to_id and modelos[tecnica][1]["relacoes"] == treino.relation_to_id
+    modelos = {tecnica: modelo_salvo("llm", tecnica, k, entidades)[1:] for tecnica in KGE}
+    for _, mapas in modelos.values():
+        assert (mapas["entidades"], mapas["relacoes"]) == (treino.entity_to_id, treino.relation_to_id)
 
+    outras = [(i, a) for i, a in enumerate(avaliadas) if notas[a]["parte"] != k]
+    apoio = collections.Counter(t for a, ts in propostas.items() if notas[a]["parte"] != k for t in ts)
     saida = {"ligacoes_no_grafo": len(triplas)}
     for nome, parte in (("separadas", separadas), ("do treino", treino)):
         lista = sorted({tuple(t) for t in parte.triples})
-        posicao = {t: i for i, t in enumerate(lista)}
-        por_metodo = {
-            "apoio": np.array([apoio[t] for t in lista], dtype=float),
-            "popularidade": np.array([len(vizinhos[indice[o]]) * len(vizinhos[indice[d]]) for o, _, d in lista], dtype=float),
-            "vizinhos em comum": np.array([len(vizinhos[indice[o]] & vizinhos[indice[d]]) for o, _, d in lista], dtype=float)}
-        for tecnica, (modelo, mapas) in modelos.items():
-            por_metodo[tecnica] = notas_filtradas(modelo, mapas, lista, triplas)
-        de_nota, certa, da_tripla = [], [], []
-        for i, a in enumerate(avaliadas):
-            if notas[a]["parte"] == k:
-                continue
-            for t in sorted(propostas[a]):
-                if t in posicao:
-                    de_nota.append(i)
-                    certa.append(certas[a][t])
-                    da_tripla.append(posicao[t])
-        da_tripla = np.array(da_tripla)
-        saida[nome] = {"de_nota": np.array(de_nota), "certa": np.array(certa), "ligacoes": len(lista),
-                       "notas": {m: v[da_tripla] for m, v in por_metodo.items()},
-                       "nota_maxima": {t: float(np.mean(por_metodo[t] >= 0.9999)) for t in KGE}}
+        pontas = [(vizinhos[indice[o]], vizinhos[indice[d]]) for o, _, d in lista]
+        por_metodo = {"apoio": np.array([apoio[t] for t in lista], dtype=float),
+                      "popularidade": np.array([len(a) * len(b) for a, b in pontas], dtype=float),
+                      "vizinhos em comum": np.array([len(a & b) for a, b in pontas], dtype=float),
+                      **{t: notas_filtradas(modelo, mapas, lista, triplas) for t, (modelo, mapas) in modelos.items()}}
+        saida[nome] = juntar_itens(lista, por_metodo, propostas, certas, outras)
     return saida
+
+
+def auc_medio(conjuntos, selecoes=None):
+    """{método: média, entre as rodadas, do AUC dele} nos itens escolhidos de cada rodada (sem escolha, todos)."""
+    selecoes = selecoes or [slice(None)] * len(conjuntos)
+    return {m: statistics.fmean(atualizacao.auc(r["certa"][s], r["notas"][m][s]) for r, s in zip(conjuntos, selecoes))
+            for m in conjuntos[0]["notas"]}
+
+
+def reamostrar_auc(conjuntos, n_notas, gerador):
+    """{método: o AUC médio em cada sorteio das notas, com reposição}."""
+    itens_da_nota = [[np.flatnonzero(r["de_nota"] == i) for i in range(n_notas)] for r in conjuntos]
+    amostras = collections.defaultdict(list)
+    for sorteio in gerador.integers(0, n_notas, (REAMOSTRAS, n_notas)):
+        selecoes = [np.concatenate([itens[i] for i in sorteio]) for itens in itens_da_nota]
+        for m, v in auc_medio(conjuntos, selecoes).items():
+            amostras[m].append(v)
+    return {m: np.array(v) for m, v in amostras.items()}
+
+
+def batem_nos_quartos(conjuntos, metodo, gerador):
+    """Quantas ligações batem com as anotações no quarto de menor e no de maior nota, com os empates sorteados."""
+    menor, maior = [], []
+    for r in conjuntos:
+        ordem = np.lexsort((gerador.random(len(r["certa"])), r["notas"][metodo]))
+        quarto = round(len(ordem) / 4)
+        menor.append(float(r["certa"][ordem[:quarto]].mean()))
+        maior.append(float(r["certa"][ordem[-quarto:]].mean()))
+    return statistics.fmean(menor), statistics.fmean(maior)
+
+
+def intervalo(valores):
+    return [float(v) for v in np.percentile(valores, [2.5, 97.5])]
+
+
+def medir_erros(por_rodada, n_notas):
+    separadas, do_treino = [r["separadas"] for r in por_rodada], [r["do treino"] for r in por_rodada]
+    gerador, valores = np.random.default_rng(0), auc_medio(separadas)
+    amostras = reamostrar_auc(separadas, n_notas, gerador)
+    melhor_regra = max((m for m in valores if m not in KGE), key=valores.get)
+    saida = {"itens_por_rodada": statistics.fmean(len(r["certa"]) for r in separadas),
+             "batem": statistics.fmean(float(r["certa"].mean()) for r in separadas), "melhor_regra": melhor_regra,
+             "metodos": {}}
+    for m in valores:
+        menor, maior = batem_nos_quartos(separadas, m, gerador)
+        saida["metodos"][m] = {
+            "auc": valores[m], "intervalo_auc": intervalo(amostras[m]),
+            "diferenca_para_a_melhor_regra": valores[m] - valores[melhor_regra],
+            "intervalo_da_diferenca": intervalo(amostras[m] - amostras[melhor_regra]),
+            "batem_no_quarto_de_menor_nota": menor, "batem_no_quarto_de_maior_nota": maior}
+    no_treino = auc_medio(do_treino)
+    saida["ligacoes_do_treino"] = {
+        t: {"auc": no_treino[t], "com_nota_maxima": statistics.fmean(r["nota_maxima"][t] for r in do_treino)}
+        for t in KGE}
+    return saida
+
+
+def mostrar_erros(saida):
+    print(f"\n== Apontar ligações suspeitas no grafo da LLM, nas ligações que o treino separou:"
+          f" {saida['itens_por_rodada']:.0f} por rodada, {saida['batem']:.1%} batem com as anotações")
+    print(f"   {'':20s}{'AUC':>7s}{'intervalo de 95%':>18s}{'diferença para a melhor regra':>32s}"
+          f"{'batem: 25% de menor nota':>27s}{'25% de maior nota':>19s}")
+    for m, x in sorted(saida["metodos"].items(), key=lambda item: -item[1]["auc"]):
+        diferenca = "(é ela)" if m == saida["melhor_regra"] else "{:+.3f} ({:+.3f} a {:+.3f})".format(
+            x["diferenca_para_a_melhor_regra"], *x["intervalo_da_diferenca"])
+        print(f"   {m:20s}{x['auc']:7.3f}{'{:.3f} a {:.3f}'.format(*x['intervalo_auc']):>18s}{diferenca:>32s}"
+              f"{x['batem_no_quarto_de_menor_nota']:27.1%}{x['batem_no_quarto_de_maior_nota']:19.1%}")
+    print("   Nas ligações com que o modelo treinou, a nota não separa nada, porque ele as decorou:")
+    for t, x in saida["ligacoes_do_treino"].items():
+        print(f"   {t:20s}{x['auc']:7.3f}   nota máxima em {x['com_nota_maxima']:.0%} das ligações")
 
 
 def parte_erros(rodadas):
     notas = sugestao.ler_notas()
-    fora = set(sugestao.ler_json(os.path.join(RAIZ, "results", "experimento5g_resultados.json"))["fora_das_medidas"])
+    fora = set(ler_json(os.path.join(RAIZ, "results", "experimento5g_resultados.json"))["fora_das_medidas"])
     propostas = sugestao.triplas_do_texto(notas, atualizacao.GRAFO_DA_LLM)
-    avaliadas = sorted(a for a in notas if a not in fora)
-    certas = {}
+    avaliadas, certas = sorted(a for a in notas if a not in fora), {}
     for a in avaliadas:
         gabarito = atualizacao.pares_anotados(notas[a]["caminho"])
         certas[a] = {t: bool(atualizacao.combina(texto_da(t[0]), texto_da(t[2]), gabarito)) for t in propostas[a]}
 
     por_rodada = []
     for k in rodadas:
-        inicio = time.time()
-        por_rodada.append(erros_na_rodada(k, notas, propostas, certas, avaliadas))
-        r = por_rodada[-1]
-        print(f"   rodada {k}: {r['ligacoes_no_grafo']} ligações no grafo; separadas: {r['separadas']['ligacoes']} "
-              f"({len(r['separadas']['certa'])} itens); do treino: {r['do treino']['ligacoes']} ({time.time() - inicio:.0f} s)", flush=True)
-
-    separadas = [r["separadas"] for r in por_rodada]
-    metodos = list(separadas[0]["notas"])
-    gerador = np.random.default_rng(0)
-
-    def auc_medio(conjuntos, selecoes):
-        """A média, entre as rodadas, do AUC de cada método nos itens escolhidos de cada rodada."""
-        return {m: statistics.fmean(atualizacao.auc(r["certa"][s], r["notas"][m][s]) for r, s in zip(conjuntos, selecoes))
-                for m in metodos}
-
-    todos = [slice(None)] * len(por_rodada)
-    valores = auc_medio(separadas, todos)
-    itens_da_nota = [[np.flatnonzero(r["de_nota"] == i) for i in range(len(avaliadas))] for r in separadas]
-    amostras = collections.defaultdict(list)
-    for sorteio in gerador.integers(0, len(avaliadas), (REAMOSTRAS, len(avaliadas))):
-        for m, v in auc_medio(separadas, [np.concatenate([itens[i] for i in sorteio]) for itens in itens_da_nota]).items():
-            amostras[m].append(v)
-    amostras = {m: np.array(v) for m, v in amostras.items()}
-    melhor_regra = max((m for m in metodos if m not in KGE), key=valores.get)
-
-    saida = {"itens_por_rodada": statistics.fmean(len(r["certa"]) for r in separadas),
-             "batem": statistics.fmean(float(r["certa"].mean()) for r in separadas), "melhor_regra": melhor_regra, "metodos": {}}
-    for m in metodos:
-        quartos = {"menor": [], "maior": []}
-        for r in separadas:
-            ordem = np.lexsort((gerador.random(len(r["certa"])), r["notas"][m]))
-            quarto = round(len(ordem) / 4)
-            quartos["menor"].append(float(r["certa"][ordem[:quarto]].mean()))
-            quartos["maior"].append(float(r["certa"][ordem[-quarto:]].mean()))
-        diferenca = amostras[m] - amostras[melhor_regra]
-        saida["metodos"][m] = {
-            "auc": valores[m], "intervalo_auc": [float(v) for v in np.percentile(amostras[m], [2.5, 97.5])],
-            "diferenca_para_a_melhor_regra": valores[m] - valores[melhor_regra],
-            "intervalo_da_diferenca": [float(v) for v in np.percentile(diferenca, [2.5, 97.5])],
-            "batem_no_quarto_de_menor_nota": statistics.fmean(quartos["menor"]),
-            "batem_no_quarto_de_maior_nota": statistics.fmean(quartos["maior"])}
-    do_treino = auc_medio([r["do treino"] for r in por_rodada], todos)
-    saida["ligacoes_do_treino"] = {t: {"auc": do_treino[t], "com_nota_maxima": statistics.fmean(r["do treino"]["nota_maxima"][t] for r in por_rodada)}
-                                   for t in KGE}
-
-    print(f"\n== Apontar ligações suspeitas no grafo da LLM, nas ligações que o treino separou: {saida['itens_por_rodada']:.0f} "
-          f"por rodada, {saida['batem']:.1%} batem com as anotações")
-    print(f"   {'':20s}{'AUC':>7s}{'intervalo de 95%':>18s}{'diferença para a melhor regra':>32s}{'batem: 25% de menor nota':>27s}"
-          f"{'25% de maior nota':>19s}")
-    for m in sorted(metodos, key=lambda m: -valores[m]):
-        x = saida["metodos"][m]
-        intervalo = f"{x['intervalo_auc'][0]:.3f} a {x['intervalo_auc'][1]:.3f}"
-        diferenca = ("(é ela)" if m == melhor_regra else
-                     f"{x['diferenca_para_a_melhor_regra']:+.3f} ({x['intervalo_da_diferenca'][0]:+.3f} a {x['intervalo_da_diferenca'][1]:+.3f})")
-        print(f"   {m:20s}{x['auc']:7.3f}{intervalo:>18s}{diferenca:>32s}{x['batem_no_quarto_de_menor_nota']:27.1%}"
-              f"{x['batem_no_quarto_de_maior_nota']:19.1%}")
-    print("   Nas ligações com que o modelo treinou, a nota não separa nada, porque ele as decorou:")
-    for t, x in saida["ligacoes_do_treino"].items():
-        print(f"   {t:20s}{x['auc']:7.3f}   nota máxima em {x['com_nota_maxima']:.0%} das ligações")
-    return saida
+        inicio, r = time.time(), erros_na_rodada(k, notas, propostas, certas, avaliadas)
+        por_rodada.append(r)
+        print(f"   rodada {k}: {r['ligacoes_no_grafo']} ligações no grafo; separadas: {r['separadas']['ligacoes']}"
+              f" ({len(r['separadas']['certa'])} itens); do treino: {r['do treino']['ligacoes']}"
+              f" ({time.time() - inicio:.0f} s)", flush=True)
+    return medir_erros(por_rodada, len(avaliadas))
 
 
 # As partes que usam os dois grafos
@@ -394,31 +403,27 @@ def nos_dois_grafos(parte, rodadas):
 
 
 def mostrar_categoria(dados):
+    faixas = [f[0] for f in FAIXAS_DE_GRAU]
     for base, d in dados.items():
         t = d["tamanhos"]
-        print(f"\n== Prever o grupo do conceito, {BASES[base]['nome']}: {t['conceitos']['media']:.0f} conceitos com grupo, "
-              f"{t['grupos']['media']:.0f} grupos (média das rodadas)")
-        faixas = [f[0] for f in FAIXAS_DE_GRAU]
-
-        def melhor(m):
-            """O classificador com mais acertos para esta entrada."""
-            return max(d["metodos"][m], key=lambda c: d["metodos"][m][c]["acertos"]["media"])
-
+        print(f"\n== Prever o grupo do conceito, {BASES[base]['nome']}: {t['conceitos']['media']:.0f} conceitos com"
+              f" grupo, {t['grupos']['media']:.0f} grupos (média das rodadas)")
         print(f"   {'':22s}" + "".join(f"{f'acertos, {c}':>28s}" for c in CLASSIFICADORES)
               + f"{'no melhor dos dois: desvio':>28s}{'F1 médio':>10s}" + "".join(f"{f:>20s}" for f in faixas))
-        for m in sorted(d["metodos"], key=lambda m: -d["metodos"][m][melhor(m)]["acertos"]["media"]):
-            x = d["metodos"][m][melhor(m)]
-            colunas = [f"{d['metodos'][m][c]['acertos']['media']:.1%}" if c in d["metodos"][m] else
-                       f"{x['acertos']['media']:.1%}" for c in CLASSIFICADORES]
-            print(f"   {m:22s}" + "".join(f"{c:>28s}" for c in colunas) + f"{x['acertos']['desvio']:28.1%}{x['f1']['media']:10.3f}"
-                  + "".join(f"{x[f]['media']:20.1%}" for f in faixas))
+        melhor = {m: max(por_classificador.values(), key=lambda x: x["acertos"]["media"])
+                  for m, por_classificador in d["metodos"].items()}
+        for m, x in sorted(melhor.items(), key=lambda item: -item[1]["acertos"]["media"]):
+            acertos = [d["metodos"][m].get(c, x)["acertos"]["media"] for c in CLASSIFICADORES]
+            print(f"   {m:22s}" + "".join(f"{a:28.1%}" for a in acertos) + f"{x['acertos']['desvio']:28.1%}"
+                  f"{x['f1']['media']:10.3f}" + "".join(f"{x[f]['media']:20.1%}" for f in faixas))
 
 
 def mostrar_duplicatas(dados):
     for base, d in dados.items():
-        t = d["tamanhos"]
-        print(f"\n== Achar a gêmea, {BASES[base]['nome']}: {t['consultas']['media']:.0f} entidades com gêmea entre "
-              f"{t['entidades']['media']:.0f}; {t['consultas com 2 vizinhos ou mais']['media']:.0f} delas com 2 vizinhos ou mais")
+        com_gemea, com_2, total = (d["tamanhos"][k]["media"] for k in (
+            "consultas", "consultas com 2 vizinhos ou mais", "entidades"))
+        print(f"\n== Achar a gêmea, {BASES[base]['nome']}: {com_gemea:.0f} entidades com gêmea entre {total:.0f};"
+              f" {com_2:.0f} delas com 2 vizinhos ou mais")
         colunas = [f"entre as {p}" for p in POSICOES] + [f"entre as {p}, com 2 vizinhos ou mais" for p in POSICOES]
         print(f"   {'':20s}" + "".join(f"{c:>38s}" for c in colunas))
         for m in sorted(d["metodos"], key=lambda m: -d["metodos"][m][colunas[1]]["media"]):
@@ -432,23 +437,18 @@ def main():
     argumentos.add_argument("--threads", type=int, default=max(1, (os.cpu_count() or 2) // 2),
                             help="núcleos de CPU usados pelo PyTorch (padrão: metade)")
     args = argumentos.parse_args()
-    sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
-    warnings.filterwarnings("ignore", category=UserWarning)
+    preparar_terminal()
     torch.set_num_threads(args.threads)
-    rodadas = range(1, args.rodadas + 1)
 
-    completa = args.rodadas == 5
-    saida = SAIDA_JSON if completa else SAIDA_JSON.replace(".json", "_teste.json")
-    dados = sugestao.ler_json(saida) if os.path.isfile(saida) else {}
-    for parte in (("categoria", "duplicatas", "erros") if args.parte == "tudo" else (args.parte,)):
+    mostrar = {"categoria": mostrar_categoria, "duplicatas": mostrar_duplicatas, "erros": mostrar_erros}
+    saida = SAIDA_JSON if args.rodadas == 5 else SAIDA_JSON.replace(".json", "_teste.json")
+    dados, rodadas = ler_json(saida) if os.path.isfile(saida) else {}, range(1, args.rodadas + 1)
+    for parte in (mostrar if args.parte == "tudo" else (args.parte,)):
         print(f"\n######## {parte}")
-        if parte == "erros":
-            dados[parte] = parte_erros(rodadas)
-        else:
-            dados[parte] = nos_dois_grafos(parte, rodadas)
-            (mostrar_categoria if parte == "categoria" else mostrar_duplicatas)(dados[parte])
-        retreino.salvar_json(dados, saida)
-    print(f"\nResultados em {os.path.relpath(saida, RAIZ)}")
+        dados[parte] = parte_erros(rodadas) if parte == "erros" else nos_dois_grafos(parte, rodadas)
+        mostrar[parte](dados[parte])
+        salvar_json(dados, saida)
+    print(f"\nResultados em {relativo(saida)}")
 
 
 if __name__ == "__main__":

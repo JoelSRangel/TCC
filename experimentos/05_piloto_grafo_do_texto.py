@@ -26,7 +26,8 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
-RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from comum import RAIZ, relativo, salvar_json
+
 PASTA_XML = os.path.join(RAIZ, "data", "raw")
 SAIDA_JSON = os.path.join(RAIZ, "results", "experimento5_piloto.json")
 SAIDA_CSV = os.path.join(RAIZ, "results", "experimento5_relacoes_para_avaliar.csv")
@@ -136,78 +137,122 @@ def chamar(url, corpo=None, timeout=1800):
         return json.loads(resposta.read().decode("utf-8"))
 
 
-def perguntar(prompt, modelo, host, esquema, maximo_tokens=2000):
-    """Resposta crua do modelo (JSON no formato do esquema) e quantos tokens ele gerou."""
+def versao_do_ollama(host):
+    """Encerra o programa se o Ollama não responder."""
+    try:
+        return chamar(f"{host}/api/version", timeout=10).get("version")
+    except (OSError, ValueError) as erro:
+        sys.exit(f"Não foi possível falar com o Ollama em {host} ({erro}). Ele está rodando?")
+
+
+def carregar_modelo(modelo, host, **opcoes):
+    """Põe o modelo na memória, para a carga não contar no tempo da primeira nota."""
+    chamar(f"{host}/api/generate", {"model": modelo, "prompt": "ok", "stream": False, "keep_alive": "30m", **opcoes,
+                                    "options": {"num_ctx": 8192, "num_predict": 1}})
+
+
+def insistir(url, corpo):
+    """Como chamar, mas espera e tenta de novo se o Ollama estiver reiniciando."""
     for tentativa in range(TENTATIVAS):
         try:
-            corpo = chamar(f"{host}/api/generate",
-                           {"model": modelo, "prompt": prompt, "stream": False, "format": esquema, "keep_alive": "30m",
-                            "options": {"temperature": 0, "seed": SEMENTE, "num_ctx": 8192,
-                                        "num_predict": maximo_tokens}})
-            break
+            return chamar(url, corpo)
         except urllib.error.HTTPError:
             raise  # o servidor respondeu com erro: tentar de novo não adianta
         except (urllib.error.URLError, ConnectionError):
-            # o Ollama pode ter reiniciado: espera e tenta de novo
             if tentativa == TENTATIVAS - 1:
                 raise
             time.sleep(30)
-    return corpo.get("response") or "", corpo.get("eval_count")
+
+
+def perguntar(prompt, modelo, host, esquema, maximo_tokens=2000):
+    """Resposta crua do modelo (JSON no formato do esquema) e quantos tokens ele gerou."""
+    resposta = insistir(f"{host}/api/generate",
+                        {"model": modelo, "prompt": prompt, "stream": False, "format": esquema, "keep_alive": "30m",
+                         "options": {"temperature": 0, "seed": SEMENTE, "num_ctx": 8192,
+                                     "num_predict": maximo_tokens}})
+    return resposta.get("response") or "", resposta.get("eval_count")
+
+
+def ler_relacoes(crua):
+    """As relações da resposta e se ela veio cortada no limite de tamanho (aí valem as que chegaram completas)."""
+    try:
+        return json.loads(crua).get("relacoes", []), False
+    except json.JSONDecodeError:
+        padrao = r'\{\s*"origem"\s*:\s*"([^"]*)"\s*,\s*"relacao"\s*:\s*"([^"]*)"\s*,\s*"destino"\s*:\s*"([^"]*)"\s*\}'
+        return [dict(zip(("origem", "relacao", "destino"), m)) for m in re.findall(padrao, crua)], True
+
+
+def chave_da_relacao(r):
+    """Duas relações com a mesma chave são a mesma."""
+    return normalizar(r["origem"]), r["relacao"], normalizar(r["destino"])
+
+
+def limpar_relacoes(relacoes):
+    """As relações sem repetições e sem as que têm uma das pontas vazia."""
+    limpas = {}
+    for r in relacoes:
+        r = {k: str(r.get(k, "")).strip() for k in ("origem", "relacao", "destino")}
+        chave = chave_da_relacao(r)
+        if chave[0] and chave[2]:
+            limpas.setdefault(chave, r)
+    return list(limpas.values())
 
 
 def extrair(prompt, modelo, host):
-    """Relações extraídas (sem repetições), a resposta crua e se ela veio cortada."""
+    """Relações extraídas, a resposta crua, se ela veio cortada e os tokens."""
     crua, tokens = perguntar(prompt, modelo, host, ESQUEMA)
-    try:
-        relacoes, cortada = json.loads(crua).get("relacoes", []), False
-    except json.JSONDecodeError:
-        # resposta cortada no limite de tamanho: aproveita as relações que chegaram completas
-        padrao = r'\{\s*"origem"\s*:\s*"([^"]*)"\s*,\s*"relacao"\s*:\s*"([^"]*)"\s*,\s*"destino"\s*:\s*"([^"]*)"\s*\}'
-        relacoes = [dict(zip(("origem", "relacao", "destino"), m)) for m in re.findall(padrao, crua)]
-        cortada = True
-    limpas, vistas = [], set()
-    for r in relacoes:
-        r = {k: str(r.get(k, "")).strip() for k in ("origem", "relacao", "destino")}
-        chave = (normalizar(r["origem"]), r["relacao"], normalizar(r["destino"]))
-        if chave[0] and chave[2] and chave not in vistas:
-            vistas.add(chave)
-            limpas.append(r)
-    return limpas, crua, cortada, tokens
+    relacoes, cortada = ler_relacoes(crua)
+    return limpar_relacoes(relacoes), crua, cortada, tokens
 
 
-def avaliar(nota, extraidas, forma):
-    """Compara a extração de uma nota com as anotações dela."""
-    texto = f" {normalizar(nota['texto'])} "
-    anotados = {normalizar(a["texto"]) for a in nota["anotacoes"]} - {""}
-    conceitos = {normalizar(r[k]) for r in extraidas for k in ("origem", "destino")}
-    pares = [(normalizar(r["origem"]), normalizar(r["destino"]), r["relacao"]) for r in extraidas]
+def ligam(par, outro, parcial):
+    """Os dois pares de conceitos (já normalizados) são os mesmos, em qualquer sentido."""
+    (a, b), (c, d) = par, outro
+    return (casa(a, c, parcial) and casa(b, d, parcial)) or (casa(a, d, parcial) and casa(b, c, parcial))
+
+
+def gabarito_das_relacoes(nota):
+    """[(conceito, conceito, tipo)] das relações anotadas, sem repetir pares."""
     gabarito = {}
     for a, tipo, b in nota["relacoes"]:
         a, b = normalizar(a), normalizar(b)
         if a and b and a != b:
             gabarito[frozenset((a, b))] = (a, b, tipo)
+    return list(gabarito.values())
+
+
+def contar_acertos(anotados, conceitos, pares, gabarito, parcial):
+    """Quantos conceitos anotados, relações anotadas e negações anotadas a extração achou. pares: ((conceito, conceito),
+    tipo) de cada relação extraída."""
+    negacoes = [(a, b) for a, b, tipo in gabarito if tipo == "negation_of"]
+    que_negam = [par for par, tipo in pares if tipo == "nega"]
+    return (sum(any(casa(a, c, parcial) for c in conceitos) for a in anotados),
+            sum(any(ligam(par, (a, b), parcial) for par, _ in pares) for a, b, _ in gabarito),
+            sum(any(ligam(par, anotado, parcial) for par in que_negam) for anotado in negacoes))
+
+
+def avaliar(nota, extraidas, forma):
+    """Compara a extração de uma nota com as anotações dela."""
+    texto, gabarito = f" {normalizar(nota['texto'])} ", gabarito_das_relacoes(nota)
+    anotados = {normalizar(a["texto"]) for a in nota["anotacoes"]} - {""}
+    pares = [((normalizar(r["origem"]), normalizar(r["destino"])), r["relacao"]) for r in extraidas]
+    conceitos = {c for par, _ in pares for c in par}
     resultado = {"relacoes_extraidas": len(extraidas), "conceitos_extraidos": len(conceitos),
                  "conceitos_no_texto": sum(f" {c} " in texto for c in conceitos),
                  "relacoes_anotadas": len(gabarito),
-                 "negacoes_anotadas": sum(tipo == "negation_of" for _, _, tipo in gabarito.values()),
+                 "negacoes_anotadas": sum(tipo == "negation_of" for _, _, tipo in gabarito),
                  "tipos": dict(collections.Counter(r["relacao"] for r in extraidas))}
     if forma == "guiada":
-        resultado["conceitos_da_lista"] = sum(c in anotados for c in conceitos)
+        resultado["conceitos_da_lista"] = len(conceitos & anotados)
     for modo in ("exata", "parcial"):
-        p = modo == "parcial"
-
-        def liga(a, b, so_negacao=False):
-            return any(((casa(o, a, p) and casa(d, b, p)) or (casa(o, b, p) and casa(d, a, p)))
-                       and (not so_negacao or t == "nega") for o, d, t in pares)
-
+        dos_conceitos, das_relacoes, das_negacoes = contar_acertos(anotados, conceitos, pares, gabarito,
+                                                                   modo == "parcial")
         if forma == "livre":
-            resultado[f"conceitos_anotados_achados_{modo}"] = sum(any(casa(a, c, p) for c in conceitos) for a in anotados)
-        resultado[f"relacoes_anotadas_achadas_{modo}"] = sum(liga(a, b) for a, b, _ in gabarito.values())
-        resultado[f"negacoes_achadas_{modo}"] = sum(liga(a, b, True) for a, b, tipo in gabarito.values()
-                                                    if tipo == "negation_of")
-    resultado["novas"] = [r for r, (o, d, _) in zip(extraidas, pares)
-                          if not any((casa(o, a, True) and casa(d, b, True)) or (casa(o, b, True) and casa(d, a, True))
-                                     for a, b, _ in gabarito.values())]
+            resultado[f"conceitos_anotados_achados_{modo}"] = dos_conceitos
+        resultado[f"relacoes_anotadas_achadas_{modo}"] = das_relacoes
+        resultado[f"negacoes_achadas_{modo}"] = das_negacoes
+    resultado["novas"] = [r for r, (par, _) in zip(extraidas, pares)
+                          if not any(ligam(par, (a, b), True) for a, b, _ in gabarito)]
     resultado["anotados_distintos"] = len(anotados)
     return resultado
 
@@ -259,6 +304,88 @@ def pct(v):
     return "    -" if v is None else f"{100 * v:5.1f}%"
 
 
+def conferir_modelos(modelos, host):
+    """Encerra o programa se o Ollama não responder ou se faltar algum modelo."""
+    try:
+        instalados = {m["name"] for m in chamar(f"{host}/api/tags", timeout=10).get("models", [])}
+    except (OSError, ValueError) as erro:
+        sys.exit(f"Não foi possível falar com o Ollama em {host} ({erro}). Ele está rodando?")
+    faltando = [m for m in modelos if m not in instalados and f"{m}:latest" not in instalados]
+    if faltando:
+        sys.exit(f"Modelos que não estão no Ollama: {faltando}. Rode: ollama pull <modelo>")
+
+
+def sortear_notas(quantas):
+    arquivos = sorted(glob.glob(os.path.join(PASTA_XML, "*.xml")))
+    return [ler_nota(a) for a in sorted(random.Random(SEMENTE).sample(arquivos, min(quantas, len(arquivos))))]
+
+
+def extrair_nota(nota, modelo, forma, host):
+    """O registro de uma nota: relações extraídas, resposta crua e avaliação. Uma falha fica no campo "erro"."""
+    comeco, registro = time.time(), {"modelo": modelo, "forma": forma, "nota": nota["arquivo"]}
+    try:
+        extraidas, crua, cortada, tokens = extrair(prompt_para(nota, forma), modelo, host)
+    except (OSError, ValueError) as erro:  # sem conexão, erro do servidor ou resposta que não é JSON
+        extraidas, crua, cortada, tokens = [], None, None, None
+        registro["erro"] = repr(erro)
+    registro.update(relacoes=extraidas, resposta=crua, cortada=cortada, tokens=tokens,
+                    segundos=round(time.time() - comeco, 1), avaliacao=avaliar(nota, extraidas, forma))
+    return registro
+
+
+def situacao_da_resposta(registro):
+    return " FALHOU" if registro.get("erro") else " (resposta cortada)" if registro["cortada"] else ""
+
+
+def extrair_todas(notas, modelo, forma, host, dados):
+    """Uma forma de extração com um modelo, em todas as notas, gravando a cada uma."""
+    print(f"\n== {modelo}, extração {forma}")
+    execucoes = []
+    for numero, nota in enumerate(notas, 1):
+        registro = extrair_nota(nota, modelo, forma, host)
+        execucoes.append(registro)
+        dados["execucoes"].append(registro)
+        salvar_json(dados, SAIDA_JSON)
+        a = registro["avaliacao"]
+        print(f"   [{numero}/{len(notas)}] {nota['arquivo']}: {a['relacoes_extraidas']} relações,"
+              f" {a['relacoes_anotadas_achadas_parcial']}/{a['relacoes_anotadas']} anotadas achadas"
+              f"{situacao_da_resposta(registro)} ({registro['segundos']} s)")
+    dados["resumo"][f"{modelo} | {forma}"] = resumir(execucoes, forma)
+    salvar_json(dados, SAIDA_JSON)
+    return execucoes
+
+
+def gravar_amostra(execucoes, notas):
+    """Planilha com relações que não estão nas anotações, para avaliar à mão.
+    execucoes: {(modelo, forma): registros}."""
+    rng = random.Random(SEMENTE)
+    texto_da_nota = {n["arquivo"]: n["texto"] for n in notas}
+    linhas = []
+    for (modelo, forma), registros in execucoes.items():
+        novas = [(e["nota"], r) for e in registros for r in e["avaliacao"]["novas"]]
+        for nota, r in rng.sample(novas, min(NOVAS_PARA_AVALIAR, len(novas))):
+            linhas.append([modelo, forma, nota, r["origem"], r["relacao"], r["destino"],
+                           trecho(texto_da_nota[nota], r["origem"], r["destino"]), "", ""])
+    rng.shuffle(linhas)  # quem avalia não deve saber de qual modelo veio cada relação
+    with open(SAIDA_CSV, "w", encoding="utf-8-sig", newline="") as f:
+        escritor = csv.writer(f, delimiter=";")
+        escritor.writerow(["modelo", "forma", "nota", "origem", "relacao", "destino", "trecho da nota",
+                           "faz sentido? (s/n)", "observação"])
+        escritor.writerows(linhas)
+    return len(linhas)
+
+
+def imprimir_tabela(resumos, titulo, largura):
+    """As medidas de cada forma de extração, uma por linha."""
+    print("\n== Resumo (somando as notas)")
+    print(f"   {titulo:{largura}s}{'relações/nota':>14s}{'conceitos no texto':>20s}{'anotadas achadas':>18s}"
+          f"{'(exata)':>9s}{'negações':>10s}{'novas':>8s}{'s/nota':>8s}")
+    for nome, r in resumos.items():
+        print(f"   {nome:{largura}s}{r['relacoes_por_nota']:14.1f}{pct(r['conceitos_no_texto']):>20s}"
+              f"{pct(r['relacoes_anotadas_achadas_parcial']):>18s}{pct(r['relacoes_anotadas_achadas_exata']):>9s}"
+              f"{pct(r['negacoes_achadas_parcial']):>10s}{pct(r['relacoes_novas']):>8s}{r['segundos_por_nota']:8.0f}")
+
+
 def main():
     argumentos = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     argumentos.add_argument("--notas", type=int, default=20, help="notas sorteadas para o piloto")
@@ -266,83 +393,27 @@ def main():
     argumentos.add_argument("--host", default="http://127.0.0.1:11434", help="endereço do Ollama")
     args = argumentos.parse_args()
     sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
+    conferir_modelos(args.modelos, args.host)
 
-    try:
-        instalados = {m["name"] for m in chamar(f"{args.host}/api/tags", timeout=10).get("models", [])}
-    except (OSError, ValueError) as erro:
-        sys.exit(f"Não foi possível falar com o Ollama em {args.host} ({erro}). Ele está rodando?")
-    faltando = [m for m in args.modelos if m not in instalados and f"{m}:latest" not in instalados]
-    if faltando:
-        sys.exit(f"Modelos que não estão no Ollama: {faltando}. Rode: ollama pull <modelo>")
-
-    arquivos = sorted(glob.glob(os.path.join(PASTA_XML, "*.xml")))
-    sorteadas = sorted(random.Random(SEMENTE).sample(arquivos, min(args.notas, len(arquivos))))
-    notas = [ler_nota(a) for a in sorteadas]
+    notas = sortear_notas(args.notas)
     print(f"{len(notas)} notas sorteadas (semente {SEMENTE}): {sum(len(n['texto']) for n in notas)} caracteres,"
           f" {sum(len(n['anotacoes']) for n in notas)} anotações, {sum(len(n['relacoes']) for n in notas)} relações")
-
     dados = {"protocolo": {"semente": SEMENTE, "modelos": args.modelos, "formas": FORMAS, "tipos": TIPOS,
                            "prompt": PROMPT, "regra_lista": REGRA_LISTA, "esquema": ESQUEMA},
              "notas": [n["arquivo"] for n in notas], "execucoes": [], "resumo": {}}
-    for modelo in args.modelos:
-        for forma in FORMAS:
-            print(f"\n== {modelo}, extração {forma}")
-            for numero, nota in enumerate(notas, 1):
-                comeco = time.time()
-                registro = {"modelo": modelo, "forma": forma, "nota": nota["arquivo"]}
-                try:
-                    extraidas, crua, cortada, tokens = extrair(prompt_para(nota, forma), modelo, args.host)
-                except (OSError, ValueError) as erro:  # sem conexão, erro do servidor ou resposta que não é JSON
-                    extraidas, crua, cortada, tokens = [], None, None, None
-                    registro["erro"] = repr(erro)  # registra a falha em vez de esconder
-                registro.update(relacoes=extraidas, resposta=crua, cortada=cortada, tokens=tokens,
-                                segundos=round(time.time() - comeco, 1), avaliacao=avaliar(nota, extraidas, forma))
-                dados["execucoes"].append(registro)
-                with open(SAIDA_JSON, "w", encoding="utf-8") as f:
-                    json.dump(dados, f, ensure_ascii=False, indent=2)
-                a = registro["avaliacao"]
-                situacao = " FALHOU" if registro.get("erro") else " (resposta cortada)" if cortada else ""
-                print(f"   [{numero}/{len(notas)}] {nota['arquivo']}: {a['relacoes_extraidas']} relações,"
-                      f" {a['relacoes_anotadas_achadas_parcial']}/{a['relacoes_anotadas']} anotadas achadas"
-                      f"{situacao} ({registro['segundos']} s)")
-            execucoes = [e for e in dados["execucoes"] if e["modelo"] == modelo and e["forma"] == forma]
-            dados["resumo"][f"{modelo} | {forma}"] = resumir(execucoes, forma)
-            with open(SAIDA_JSON, "w", encoding="utf-8") as f:
-                json.dump(dados, f, ensure_ascii=False, indent=2)
+    execucoes = {(modelo, forma): extrair_todas(notas, modelo, forma, args.host, dados)
+                 for modelo in args.modelos for forma in FORMAS}
+    na_planilha = gravar_amostra(execucoes, notas)
 
-    # Amostra de relações novas (fora das anotações) para avaliação humana
-    rng = random.Random(SEMENTE)
-    texto_da_nota = {n["arquivo"]: n["texto"] for n in notas}
-    linhas = []
-    for modelo in args.modelos:
-        for forma in FORMAS:
-            novas = [(e["nota"], r) for e in dados["execucoes"]
-                     if e["modelo"] == modelo and e["forma"] == forma for r in e["avaliacao"]["novas"]]
-            for nota, r in rng.sample(novas, min(NOVAS_PARA_AVALIAR, len(novas))):
-                linhas.append([modelo, forma, nota, r["origem"], r["relacao"], r["destino"],
-                               trecho(texto_da_nota[nota], r["origem"], r["destino"]), "", ""])
-    rng.shuffle(linhas)  # mistura modelos e formas, para quem avalia não saber de onde veio cada uma
-    with open(SAIDA_CSV, "w", encoding="utf-8-sig", newline="") as f:
-        escritor = csv.writer(f, delimiter=";")
-        escritor.writerow(["modelo", "forma", "nota", "origem", "relacao", "destino", "trecho da nota",
-                           "faz sentido? (s/n)", "observação"])
-        escritor.writerows(linhas)
-
-    print("\n== Resumo (somando as notas)")
-    print(f"   {'modelo | forma':24s}{'relações/nota':>14s}{'conceitos no texto':>20s}{'anotadas achadas':>18s}"
-          f"{'(exata)':>9s}{'negações':>10s}{'novas':>8s}{'s/nota':>8s}")
-    for nome, r in dados["resumo"].items():
-        print(f"   {nome:24s}{r['relacoes_por_nota']:14.1f}{pct(r['conceitos_no_texto']):>20s}"
-              f"{pct(r['relacoes_anotadas_achadas_parcial']):>18s}{pct(r['relacoes_anotadas_achadas_exata']):>9s}"
-              f"{pct(r['negacoes_achadas_parcial']):>10s}{pct(r['relacoes_novas']):>8s}{r['segundos_por_nota']:8.0f}")
+    imprimir_tabela(dados["resumo"], "modelo | forma", 24)
     for nome, r in dados["resumo"].items():
         extra = (f"conceitos anotados achados {pct(r['conceitos_anotados_achados_parcial']).strip()}"
                  if "conceitos_anotados_achados_parcial" in r else
                  f"conceitos dentro da lista {pct(r['conceitos_da_lista']).strip()}")
         print(f"   {nome}: {extra}; falhas {r['falhas']}; respostas cortadas {r['respostas_cortadas']};"
               f" tipos {r['tipos']}")
-    print(f"\nResultados em {os.path.relpath(SAIDA_JSON, RAIZ)}")
-    print(f"Relações novas para avaliar à mão: {os.path.relpath(SAIDA_CSV, RAIZ)} ({len(linhas)} linhas)")
+    print(f"\nResultados em {relativo(SAIDA_JSON)}")
+    print(f"Relações novas para avaliar à mão: {relativo(SAIDA_CSV)} ({na_planilha} linhas)")
 
 
 if __name__ == "__main__":

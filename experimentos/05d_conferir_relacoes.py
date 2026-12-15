@@ -17,16 +17,15 @@ Uso:
 import argparse
 import collections
 import csv
-import importlib.util
 import io
-import json
 import math
 import os
 import random
 import re
 import sys
 
-RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from comum import RAIZ, carregar, ler_json, relativo
+
 PLANILHA = os.path.join(RAIZ, "results", "experimento5d_relacoes_para_conferir.csv")
 AMOSTRA = os.path.join(RAIZ, "results", "experimento5d_relacoes_para_conferir.json")
 SAIDA_JSON = os.path.join(RAIZ, "results", "experimento5d_conferencia.json")
@@ -37,15 +36,7 @@ RESPOSTAS = ("s", "i", "t", "n")
 COLUNAS = ["número", "nota", "ligação", "trecho da nota", "certa? (s/i/t/n)", "observação"]
 MARGEM = 120  # caracteres antes e depois dos termos no trecho da nota
 
-
-def carregar(nome, arquivo):
-    spec = importlib.util.spec_from_file_location(nome, os.path.join(RAIZ, "experimentos", arquivo))
-    modulo = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(modulo)
-    return modulo
-
-
-grafo = carregar("grafo", "05d_grafo_do_texto.py")
+grafo = carregar("05d_grafo_do_texto.py")
 piloto, categorias = grafo.piloto, grafo.categorias
 
 
@@ -57,55 +48,59 @@ def ocorrencias(texto, termo):
     return [(m.start(), m.end()) for m in re.finditer(rf"(?<!\w){re.escape(termo)}(?!\w)", texto, re.IGNORECASE)]
 
 
+def juntar(intervalos):
+    """Os intervalos em ordem, com os que se tocam ou se sobrepõem unidos em um só."""
+    juntos = []
+    for a, b in sorted(intervalos):
+        if juntos and a <= juntos[-1][1]:
+            juntos[-1] = (juntos[-1][0], max(b, juntos[-1][1]))
+        else:
+            juntos.append((a, b))
+    return juntos
+
+
+def marcar(texto, inicio, fim, marcas):
+    """O texto de inicio a fim, com as marcas que caem nele entre colchetes."""
+    partes, posicao = [], inicio
+    for a, b in marcas:
+        if inicio <= a and b <= fim:
+            partes += [texto[posicao:a], "[", texto[a:b], "]"]
+            posicao = b
+    partes.append(texto[posicao:fim])
+    return ("…" if inicio else "") + "".join(partes) + ("…" if fim < len(texto) else "")
+
+
 def trecho(texto, origem, destino):
     """O trecho da nota em volta dos dois termos da relação, com os termos entre colchetes. Escolhe as duas
     ocorrências mais próximas uma da outra; se ficarem longe, mostra os dois pedaços."""
     texto = " ".join(texto.split())
     de_origem, de_destino = ocorrencias(texto, origem), ocorrencias(texto, destino)
     if de_origem and de_destino:
-        marcas = list(min(((o, d) for o in de_origem for d in de_destino), key=lambda p: abs(p[0][0] - p[1][0])))
+        marcas = min(((o, d) for o in de_origem for d in de_destino), key=lambda p: abs(p[0][0] - p[1][0]))
     else:
         marcas = (de_origem or de_destino)[:1]
-    faltam = [termo for termo, achou in ((origem, de_origem), (destino, de_destino)) if not achou]
-    aviso = "".join(f" («{termo}» não aparece igual no texto)" for termo in faltam)
-    if not marcas:
-        return aviso.strip()
-    juntas = []  # um termo dentro do outro vira uma marca só
-    for a, b in sorted(marcas):
-        if juntas and a <= juntas[-1][1]:
-            juntas[-1] = (juntas[-1][0], max(b, juntas[-1][1]))
-        else:
-            juntas.append((a, b))
-    janelas = []
-    for a, b in juntas:
-        inicio, fim = max(0, a - MARGEM), min(len(texto), b + MARGEM)
-        if janelas and inicio <= janelas[-1][1]:
-            janelas[-1] = (janelas[-1][0], fim)
-        else:
-            janelas.append((inicio, fim))
-    pedacos = []
-    for inicio, fim in janelas:
-        partes, posicao = [], inicio
-        for a, b in juntas:
-            if inicio <= a and b <= fim:
-                partes += [texto[posicao:a], "[", texto[a:b], "]"]
-                posicao = b
-        partes.append(texto[posicao:fim])
-        pedacos.append(("…" if inicio else "") + "".join(partes) + ("…" if fim < len(texto) else ""))
-    return " ".join(pedacos) + aviso
-
-
-def para_mostrar(caminho):
-    """O caminho a partir da pasta do projeto, ou inteiro se estiver em outro disco."""
-    try:
-        return os.path.relpath(caminho, RAIZ)
-    except ValueError:
-        return caminho
+    marcas = juntar(marcas)  # um termo dentro do outro vira uma marca só
+    janelas = juntar((max(0, a - MARGEM), min(len(texto), b + MARGEM)) for a, b in marcas)
+    aviso = "".join(f" («{termo}» não aparece igual no texto)"
+                    for termo, achou in ((origem, de_origem), (destino, de_destino)) if not achou)
+    return (" ".join(marcar(texto, inicio, fim, marcas) for inicio, fim in janelas) + aviso).strip()
 
 
 def celula(texto):
     """O Excel lê como fórmula o que começa com estes sinais; um espaço antes faz ele ler como texto."""
     return " " + texto if texto[:1] in ("=", "+", "-", "@") else texto
+
+
+def gravar_planilha(linhas, caminho):
+    """A planilha para conferir à mão. linhas: relações com nota, origem, relacao e destino."""
+    with open(caminho, "w", encoding="utf-8-sig", newline="") as f:
+        escritor = csv.writer(f, delimiter=";")
+        escritor.writerow(COLUNAS)
+        for numero, x in enumerate(linhas, 1):
+            texto = grafo.ner.texto_cru(os.path.join(piloto.PASTA_XML, x["nota"]))
+            ligacao = f"{x['origem']} → {x['relacao'].replace('_', ' ')} → {x['destino']}"
+            escritor.writerow([numero, x["nota"], celula(ligacao), celula(trecho(texto, x["origem"], x["destino"])),
+                               "", ""])
 
 
 def relacoes_do_grafo():
@@ -114,8 +109,7 @@ def relacoes_do_grafo():
     do_piloto = {os.path.basename(a) for a in grafo.ner.divisao()[2]}
     marcadas = {}
     for k in range(1, grafo.PARTES + 1):
-        with open(grafo.arquivo_conceitos(k), encoding="utf-8") as f:
-            marcadas.update({n["arquivo"]: n for n in json.load(f)["notas"]})
+        marcadas.update({n["arquivo"]: n for n in ler_json(grafo.arquivo_conceitos(k))["notas"]})
     relacoes = {grupo: [] for grupo in GRUPOS}
     for nota, r in sorted(grafo.registros_de_relacoes().items()):
         if nota in do_piloto or nota not in marcadas or not grafo.em_dia(r, marcadas[nota]):
@@ -135,21 +129,14 @@ def relacoes_do_grafo():
 
 def sortear(de_novo):
     if os.path.exists(PLANILHA) and not de_novo:
-        sys.exit(f"{os.path.relpath(PLANILHA, RAIZ)} já existe e pode ter respostas. Para sortear outra amostra por"
+        sys.exit(f"{relativo(PLANILHA)} já existe e pode ter respostas. Para sortear outra amostra por"
                  " cima dela, use --de-novo.")
     relacoes = relacoes_do_grafo()
     rng = random.Random(SEMENTE)
     amostra = [{"grupo": grupo, **x} for grupo in GRUPOS
                for x in rng.sample(relacoes[grupo], min(POR_GRUPO, len(relacoes[grupo])))]
     rng.shuffle(amostra)  # mistura os dois grupos, para quem confere não saber de qual grafo veio cada relação
-    with open(PLANILHA, "w", encoding="utf-8-sig", newline="") as f:
-        escritor = csv.writer(f, delimiter=";")
-        escritor.writerow(COLUNAS)
-        for numero, x in enumerate(amostra, 1):
-            texto = grafo.ner.texto_cru(os.path.join(piloto.PASTA_XML, x["nota"]))
-            ligacao = f"{x['origem']} → {x['relacao'].replace('_', ' ')} → {x['destino']}"
-            escritor.writerow([numero, x["nota"], celula(ligacao), celula(trecho(texto, x["origem"], x["destino"])),
-                               "", ""])
+    gravar_planilha(amostra, PLANILHA)
     grafo.salvar({"semente": SEMENTE, "por_grupo": POR_GRUPO,
                   "relacoes_no_grafo": {grupo: {"relacoes": len(relacoes[grupo]),
                                                 "batem_com_as_anotacoes": sum(x["bate_com_as_anotacoes"]
@@ -159,7 +146,7 @@ def sortear(de_novo):
     for grupo in GRUPOS:
         print(f"   {grupo}: {len(relacoes[grupo])} relações no grafo, {sum(x['grupo'] == grupo for x in amostra)}"
               f" sorteadas")
-    print(f"Planilha para conferir: {os.path.relpath(PLANILHA, RAIZ)} ({len(amostra)} linhas)")
+    print(f"Planilha para conferir: {relativo(PLANILHA)} ({len(amostra)} linhas)")
 
 
 def ler_respostas(caminho):
@@ -211,54 +198,50 @@ def ponderada(partes):
             "respostas": sum(n for _, _, n in partes)}
 
 
+def certa(x, r):
+    return r == "s"
+
+
 def certa_no_filtrado(x, r):
     return (x["situacao"] == "respeita" and r == "s") or (x["situacao"] == "direção trocada" and r == "i")
 
 
-def conferir(caminho):
-    with open(AMOSTRA, encoding="utf-8") as f:
-        amostra = json.load(f)
-    respostas, invalidas = ler_respostas(caminho)
-    linhas = [(x, respostas[x["numero"]]) for x in amostra["linhas"] if x["numero"] in respostas]
-    if invalidas:
-        print(f"Atenção: respostas que não são s, i, t ou n nas linhas {invalidas}; elas ficaram de fora")
-    no_grafo = amostra["relacoes_no_grafo"]
+def tem_a_ver(x, r):
+    return r in ("s", "i", "t")
 
-    def do_grupo(grupo, cond=lambda x: True):
-        return [(x, r) for x, r in linhas if x["grupo"] == grupo and cond(x)]
 
-    def no_completo(teste, cond=lambda x: True, tamanho=lambda g: no_grafo[g]["relacoes"]):
-        return ponderada([(tamanho(g), sum(teste(x, r) for x, r in do_grupo(g, cond)), len(do_grupo(g, cond)))
-                          for g in GRUPOS])
+def na_amostra(linhas, teste):
+    return proporcao(sum(teste(x, r) for x, r in linhas), len(linhas))
 
-    certa, tem_a_ver = (lambda x, r: r == "s"), (lambda x, r: r in ("s", "i", "t"))
-    filtrado, fora = do_grupo("filtrado"), do_grupo("só no completo")
-    batem = lambda x: x["bate_com_as_anotacoes"]
-    medidas = {
+
+def no_completo(linhas, tamanhos, teste):
+    """A proporção no grafo completo, que junta os dois grupos sorteados. tamanhos: {grupo: relações que ele tem}."""
+    do_grupo = {g: [(x, r) for x, r in linhas if x["grupo"] == g] for g in GRUPOS}
+    return ponderada([(tamanhos[g], sum(teste(x, r) for x, r in do_grupo[g]), len(do_grupo[g])) for g in GRUPOS])
+
+
+def medir(linhas, no_grafo):
+    """As proporções em cada grafo. linhas: (relação, resposta); no_grafo: quantas relações cada grupo tem."""
+    filtrado, fora = ([(x, r) for x, r in linhas if x["grupo"] == g] for g in GRUPOS)
+    batem = [(x, r) for x, r in linhas if x["bate_com_as_anotacoes"]]
+    novas = [(x, r) for x, r in linhas if not x["bate_com_as_anotacoes"]]
+    todas = {g: no_grafo[g]["relacoes"] for g in GRUPOS}
+    que_batem = {g: no_grafo[g]["batem_com_as_anotacoes"] for g in GRUPOS}
+    que_sao_novas = {g: todas[g] - que_batem[g] for g in GRUPOS}
+    return {
         "certas": {
-            "grafo completo": no_completo(certa),
-            "grafo filtrado": proporcao(sum(certa_no_filtrado(x, r) for x, r in filtrado), len(filtrado)),
-            "só no grafo completo": proporcao(sum(certa(x, r) for x, r in fora), len(fora)),
-            "no completo, as que batem com as anotações": no_completo(
-                certa, batem, lambda g: no_grafo[g]["batem_com_as_anotacoes"]),
-            "no completo, as novas": no_completo(
-                certa, lambda x: not batem(x), lambda g: no_grafo[g]["relacoes"] - no_grafo[g]["batem_com_as_anotacoes"])},
+            "grafo completo": no_completo(linhas, todas, certa),
+            "grafo filtrado": na_amostra(filtrado, certa_no_filtrado),
+            "só no grafo completo": na_amostra(fora, certa),
+            "no completo, as que batem com as anotações": no_completo(batem, que_batem, certa),
+            "no completo, as novas": no_completo(novas, que_sao_novas, certa)},
         "termos têm a ver (s, i ou t)": {
-            "grafo completo": no_completo(tem_a_ver),
-            "grafo filtrado": proporcao(sum(tem_a_ver(x, r) for x, r in filtrado), len(filtrado))}}
-    respostas_por_tipo = collections.defaultdict(collections.Counter)
-    for x, r in linhas:
-        respostas_por_tipo[x["relacao"]][r] += 1
-    grafo.salvar({"planilha": para_mostrar(caminho), "respondidas": len(linhas),
-                  "linhas": len(amostra["linhas"]), "respostas_invalidas": invalidas,
-                  "respostas": dict(collections.Counter(r for _, r in linhas)), "medidas": medidas,
-                  "respostas_por_tipo_na_amostra": {t: dict(c) for t, c in sorted(respostas_por_tipo.items())}},
-                 SAIDA_JSON)
+            "grafo completo": no_completo(linhas, todas, tem_a_ver),
+            "grafo filtrado": na_amostra(filtrado, tem_a_ver)}}
 
+
+def imprimir_medidas(medidas):
     pct = piloto.pct
-    print(f"\n== Conferência à mão: {len(linhas)} de {len(amostra['linhas'])} relações respondidas"
-          f" ({len(filtrado)} do grafo filtrado, {len(fora)} só do completo)")
-    print(f"   respostas: {dict(collections.Counter(r for _, r in linhas))}")
     for nome, grupo in medidas.items():
         print(f"\n   {nome:44s}{'fração':>8s}   intervalo de 95%")
         for rotulo, m in grupo.items():
@@ -267,10 +250,32 @@ def conferir(caminho):
             else:
                 print(f"   {rotulo:44s}{pct(m['valor']):>8s}   {pct(m['de']).strip()} a {pct(m['ate']).strip()}"
                       f"  ({m['respostas']} respostas)")
+
+
+def conferir(caminho):
+    amostra = ler_json(AMOSTRA)
+    respostas, invalidas = ler_respostas(caminho)
+    linhas = [(x, respostas[x["numero"]]) for x in amostra["linhas"] if x["numero"] in respostas]
+    if invalidas:
+        print(f"Atenção: respostas que não são s, i, t ou n nas linhas {invalidas}; elas ficaram de fora")
+    medidas, contagem = medir(linhas, amostra["relacoes_no_grafo"]), dict(collections.Counter(r for _, r in linhas))
+    por_tipo = collections.defaultdict(collections.Counter)
+    for x, r in linhas:
+        por_tipo[x["relacao"]][r] += 1
+    grafo.salvar({"planilha": relativo(caminho), "respondidas": len(linhas), "linhas": len(amostra["linhas"]),
+                  "respostas_invalidas": invalidas, "respostas": contagem, "medidas": medidas,
+                  "respostas_por_tipo_na_amostra": {t: dict(c) for t, c in sorted(por_tipo.items())}}, SAIDA_JSON)
+
+    no_filtrado = sum(x["grupo"] == "filtrado" for x, _ in linhas)
+    print(f"\n== Conferência à mão: {len(linhas)} de {len(amostra['linhas'])} relações respondidas"
+          f" ({no_filtrado} do grafo filtrado, {len(linhas) - no_filtrado} só do completo)")
+    print(f"   respostas: {contagem}")
+    imprimir_medidas(medidas)
     print("\n   na amostra, por tipo de ligação (sem pesar os grupos): certas / respondidas")
-    for tipo, c in sorted(respostas_por_tipo.items(), key=lambda t: -sum(t[1].values())):
-        print(f"   {tipo.replace('_', ' '):18s}{c['s']:4d} / {sum(c.values()):<4d}{pct(c['s'] / sum(c.values())):>8s}")
-    print(f"\nMedidas em {os.path.relpath(SAIDA_JSON, RAIZ)}")
+    for tipo, c in sorted(por_tipo.items(), key=lambda t: -sum(t[1].values())):
+        total = sum(c.values())
+        print(f"   {tipo.replace('_', ' '):18s}{c['s']:4d} / {total:<4d}{piloto.pct(c['s'] / total):>8s}")
+    print(f"\nMedidas em {relativo(SAIDA_JSON)}")
 
 
 def main():

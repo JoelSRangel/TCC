@@ -33,7 +33,7 @@ class EmbeddingVisualizer:
             for j, text in enumerate(self.texts):
                 if text.lower() in target_lower:
                     plt.annotate(text, (vectors_2d[j, 0], vectors_2d[j, 1]),
-                                 textcoords="offset points", xytext=(5,5),
+                                 textcoords="offset points", xytext=(5, 5),
                                  ha='center', weight='bold', fontsize=11,
                                  bbox=dict(boxstyle="round,pad=0.3", fc="yellow", alpha=0.8))
                     plt.scatter(vectors_2d[j, 0], vectors_2d[j, 1], color='red', s=150, edgecolors='black', zorder=5)

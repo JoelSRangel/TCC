@@ -1,9 +1,9 @@
 """
 Experimento 7: sugestão de diagnósticos para uma nota nova.
 
-Validação cruzada nas 5 partes do experimento 5d. Os conceitos vêm do BioBERTpt que não viu a nota, as doenças escritas nela
-ficam escondidas, e o gabarito são as doenças anotadas e não negadas. Compara popularidade, coocorrência nas notas, consulta
-ao grafo, TransE, ComplEx, RotatE e Node2Vec, no grafo das anotações e no do texto.
+Validação cruzada nas 5 partes do experimento 5d. Os conceitos vêm do BioBERTpt que não viu a nota, as doenças escritas
+nela ficam escondidas, e o gabarito são as doenças anotadas e não negadas. Compara popularidade, coocorrência nas notas,
+consulta ao grafo, TransE, ComplEx, RotatE e Node2Vec, no grafo das anotações e no do texto.
 
 Saídas: results/experimento7/ e results/experimento7_resultados.json
 
@@ -18,15 +18,11 @@ import argparse
 import collections
 import functools
 import glob
-import importlib.util
-import json
-import logging
 import os
 import re
 import statistics
 import sys
 import time
-import warnings
 import xml.etree.ElementTree as ET
 
 import numpy as np
@@ -34,7 +30,8 @@ import pykeen
 import torch
 from pykeen.triples import TriplesFactory
 
-RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from comum import RAIZ, carregar, ler_json, preparar_terminal, relativo, salvar_json
+
 PASTA = os.path.join(RAIZ, "results", "experimento7")
 SAIDA_JSON = os.path.join(RAIZ, "results", "experimento7_resultados.json")
 PASTA_GRAFOS = os.path.join(RAIZ, "results", "experimento5g", "prontas")
@@ -51,7 +48,8 @@ NEGAM_PARA_TRAS = {"AUSENTE", "AUSENTES", "NEGATIVO", "NEGATIVA", "NEGATIVOS", "
 FIM_DA_FRASE = re.compile(r"[.;:!?\n]")
 
 # As perguntas feitas ao modelo para cada conceito da nota: (tipo de ligação, ponta em que a doença fica)
-CONSULTAS_5G = (("associado_a", "destino"), ("associado_a", "origem"), ("trata", "destino"), ("tem_resultado", "destino"))
+CONSULTAS_5G = (("associado_a", "destino"), ("associado_a", "origem"), ("trata", "destino"),
+                ("tem_resultado", "destino"))
 GRAFOS = {
     "anotacoes": {"nome": "anotações", "resultados": "experimento1_ampliado_resultados.json",
                   "consultas": (("associated_with", "destino"), ("associated_with", "origem"))},
@@ -67,17 +65,9 @@ MODELO_FINAL = ("5g_completo", "RotatE")
 N2V_DIMENSAO, N2V_PASSOS, N2V_CAMINHADAS, N2V_JANELA, N2V_NEGATIVOS = 64, 10, 10, 10, 5
 N2V_EPOCAS, N2V_LOTE, N2V_TAXA = 3, 4096, 0.01
 
-
-def carregar(nome, arquivo):
-    spec = importlib.util.spec_from_file_location(nome, os.path.join(RAIZ, "experimentos", arquivo))
-    modulo = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(modulo)
-    return modulo
-
-
 # Treino e avaliação dos modelos: os do experimento 1; conceitos e ligações das notas: os dos experimentos 5
-retreino = carregar("retreino", "01_retreino_kge.py")
-g5 = carregar("g5", "05g_grafo_do_texto_27b.py")
+retreino = carregar("01_retreino_kge.py")
+g5 = carregar("05g_grafo_do_texto_27b.py")
 bancada, piloto, grafo = g5.bancada, g5.piloto, g5.grafo
 categorias, ner = grafo.categorias, grafo.ner
 
@@ -87,22 +77,17 @@ def casa(a, b):
     return piloto.casa(a, b, True)
 
 
-def ler_json(caminho):
-    with open(caminho, encoding="utf-8") as f:
-        return json.load(f)
-
-
 # As notas
 def trechos_negados(texto, spans):
     """Os trechos que a nota nega: os que vêm logo depois de uma palavra de negação, na mesma frase, ou logo antes
     de "ausente" e parecidas."""
-    negados = set()
-    for gatilho in (s for s in spans if s[2] == "negacao"):
-        para_tras = piloto.normalizar(texto[gatilho[0]:gatilho[1]]) in NEGAM_PARA_TRAS
-        for s in spans:
-            depois = s[1] <= gatilho[0] if para_tras else gatilho[1] <= s[0]
-            entre = texto[s[1]:gatilho[0]] if para_tras else texto[gatilho[1]:s[0]]
-            if s[2] != "negacao" and depois and len(entre) <= ESCOPO_DA_NEGACAO and not FIM_DA_FRASE.search(entre):
+    negados, outros = set(), [s for s in spans if s[2] != "negacao"]
+    for inicio, fim, _ in (s for s in spans if s[2] == "negacao"):
+        para_tras = piloto.normalizar(texto[inicio:fim]) in NEGAM_PARA_TRAS
+        for s in outros:
+            do_lado_negado = s[1] <= inicio if para_tras else fim <= s[0]
+            entre = texto[s[1]:inicio] if para_tras else texto[fim:s[0]]
+            if do_lado_negado and len(entre) <= ESCOPO_DA_NEGACAO and not FIM_DA_FRASE.search(entre):
                 negados.add(s)
     return negados
 
@@ -136,8 +121,8 @@ def ler_notas():
     for k in range(1, grafo.PARTES + 1):
         for item in g5.notas_da_parte(k):
             n = bancada.nota_marcada(item)
-            notas[item["arquivo"]] = {"arquivo": item["arquivo"], "parte": k, "caminho": n["caminho"], "lista": n["lista"],
-                                      "conceitos": conceitos_da_nota(n["texto"], n["spans"]),
+            notas[item["arquivo"]] = {"arquivo": item["arquivo"], "parte": k, "caminho": n["caminho"],
+                                      "lista": n["lista"], "conceitos": conceitos_da_nota(n["texto"], n["spans"]),
                                       "diagnosticos": diagnosticos_anotados(n["caminho"])}
     return notas
 
@@ -158,12 +143,14 @@ def triplas_das_anotacoes(notas):
 
 
 def triplas_do_texto(notas, g):
+    """As ligações de cada nota que estão no grafo g do experimento 5g."""
     with open(os.path.join(PASTA_GRAFOS, GRAFOS[g]["arquivo"]), encoding="utf-8") as f:
-        validas = {tuple(linha.rstrip("\r\n").split("\t")) for linha in f if linha.strip()}
+        no_grafo = {tuple(linha.rstrip("\r\n").split("\t")) for linha in f if linha.strip()}
     registros, por_nota = g5.registros_de_relacoes(), {}
     for arquivo, n in notas.items():
         lista = {piloto.normalizar(c["texto"]): c["categoria"] for c in n["lista"]}
-        por_nota[arquivo] = set(grafo.triplas_da_nota(registros[arquivo]["relacoes"], lista)[GRAFOS[g]["indice"]]) & validas
+        da_nota = grafo.triplas_da_nota(registros[arquivo]["relacoes"], lista)[GRAFOS[g]["indice"]]
+        por_nota[arquivo] = set(da_nota) & no_grafo
     return por_nota
 
 
@@ -230,36 +217,56 @@ def treinar_kge(triplas, g, rotulo, semente, max_epocas, tentativas=3):
     acaso = retreino.referencia_ao_acaso(treino.num_entities)["MRR"]
     nome, dimensao = MODELOS[rotulo]
     for tentativa in range(tentativas):
-        modelo, info = retreino.treinar(nome, dimensao, config["perda"], config["negativos"], config["taxa"],
-                                        semente + tentativa, treino, validacao, max_epocas)
+        modelo, info = retreino.treinar(nome, dimensao, config, semente + tentativa, treino, validacao, max_epocas)
         if (info["mrr_validacao"] or 0) >= 5 * acaso:
             break
     return modelo, treino, {**info, "configuracao": config, "tentativas": tentativa + 1}
 
 
-def treinar_node2vec(triplas, semente, epocas=N2V_EPOCAS):
-    """Vetores das entidades: caminhadas ao acaso pelo grafo, sem direção, e skip-gram com amostragem negativa."""
+def vizinhanca(triplas):
+    """As entidades em ordem, {entidade: índice} e os índices dos vizinhos de cada uma, sem direção."""
     entidades = sorted({x for o, _, d in triplas for x in (o, d)})
     indice = {e: i for i, e in enumerate(entidades)}
     vizinhos = [set() for _ in entidades]
     for o, _, d in triplas:
         vizinhos[indice[o]].add(indice[d])
         vizinhos[indice[d]].add(indice[o])
-    grau = np.array([len(v) for v in vizinhos])
+    return entidades, indice, vizinhos
+
+
+def caminhar(vizinhos, grau, gerador):
+    """Caminhadas ao acaso pelo grafo, uma por linha, com N2V_CAMINHADAS a partir de cada entidade."""
     inicio = np.concatenate([[0], np.cumsum(grau)[:-1]])
     adjacentes = np.array([x for v in vizinhos for x in sorted(v)])
-
-    gerador = np.random.default_rng(semente)
-    torch.manual_seed(semente)
-    atual = np.tile(np.arange(len(entidades)), N2V_CAMINHADAS)
+    atual = np.tile(np.arange(len(vizinhos)), N2V_CAMINHADAS)
     caminhadas = [atual]
     for _ in range(N2V_PASSOS - 1):
         atual = adjacentes[inicio[atual] + gerador.integers(0, grau[atual])]
         caminhadas.append(atual)
-    caminhadas = np.stack(caminhadas, axis=1)
-    centros = np.concatenate([caminhadas[:, :-d].ravel() for d in range(1, N2V_JANELA)])
-    contextos = np.concatenate([caminhadas[:, d:].ravel() for d in range(1, N2V_JANELA)])
-    centros, contextos = np.concatenate([centros, contextos]), np.concatenate([contextos, centros])
+    return np.stack(caminhadas, axis=1)
+
+
+def pares_de_contexto(caminhadas):
+    """Os pares (centro, contexto) das entidades a menos de N2V_JANELA passos uma da outra, nos dois sentidos."""
+    antes = np.concatenate([caminhadas[:, :-d].ravel() for d in range(1, N2V_JANELA)])
+    depois = np.concatenate([caminhadas[:, d:].ravel() for d in range(1, N2V_JANELA)])
+    return np.concatenate([antes, depois]), np.concatenate([depois, antes])
+
+
+def perda_skip_gram(centros, contextos, negativos):
+    """centros e contextos: um vetor por par; negativos: N2V_NEGATIVOS vetores por par."""
+    positivo = torch.nn.functional.logsigmoid((centros * contextos).sum(1))
+    negativo = torch.nn.functional.logsigmoid(-(centros.unsqueeze(1) * negativos).sum(2)).sum(1)
+    return -(positivo + negativo).mean()
+
+
+def treinar_node2vec(triplas, semente, epocas=N2V_EPOCAS):
+    """{entidade: índice} e os vetores: caminhadas ao acaso e skip-gram com amostragem negativa."""
+    entidades, indice, vizinhos = vizinhanca(triplas)
+    grau = np.array([len(v) for v in vizinhos])
+    gerador = np.random.default_rng(semente)
+    torch.manual_seed(semente)
+    centros, contextos = pares_de_contexto(caminhar(vizinhos, grau, gerador))
 
     entrada = torch.nn.Embedding(len(entidades), N2V_DIMENSAO, sparse=True)
     saida = torch.nn.Embedding(len(entidades), N2V_DIMENSAO, sparse=True)
@@ -271,12 +278,9 @@ def treinar_node2vec(triplas, semente, epocas=N2V_EPOCAS):
         ordem = gerador.permutation(len(centros))
         for i in range(0, len(ordem), N2V_LOTE):
             lote = ordem[i:i + N2V_LOTE]
-            c, o = torch.as_tensor(centros[lote]), torch.as_tensor(contextos[lote])
-            n = torch.multinomial(pesos, len(lote) * N2V_NEGATIVOS, replacement=True).view(len(lote), N2V_NEGATIVOS)
-            vc = entrada(c)
-            positivo = torch.nn.functional.logsigmoid((vc * saida(o)).sum(1))
-            negativo = torch.nn.functional.logsigmoid(-(vc.unsqueeze(1) * saida(n)).sum(2)).sum(1)
-            perda = -(positivo + negativo).mean()
+            negativos = torch.multinomial(pesos, len(lote) * N2V_NEGATIVOS, replacement=True)
+            perda = perda_skip_gram(entrada(torch.as_tensor(centros[lote])), saida(torch.as_tensor(contextos[lote])),
+                                    saida(negativos.view(len(lote), N2V_NEGATIVOS)))
             otimizador.zero_grad()
             perda.backward()
             otimizador.step()
@@ -305,7 +309,8 @@ def vetores_do_grafo(triplas, candidatos, textos):
 
 def contagens(notas):
     """Em quantas notas cada doença aparece, em quantas cada conceito aparece, e cada par junto."""
-    popularidade, ocorrencias, juntos = collections.Counter(), collections.Counter(), collections.defaultdict(collections.Counter)
+    popularidade, ocorrencias = collections.Counter(), collections.Counter()
+    juntos = collections.defaultdict(collections.Counter)
     for n in notas:
         doencas = n["conceitos"].get("doenca", set())
         conceitos = entradas(n["conceitos"], "todos os conceitos")
@@ -351,92 +356,115 @@ def medir(sugeridas, ocultos, comuns):
             "fora_dos_comuns": any(a and not any(casa(s, c) for c in comuns) for s, a in zip(sugeridas, acertos))}
 
 
-def avaliar_metodo(teste, candidatos, popularidade, por_entrada, comuns):
-    """por_entrada: {conceito: pontuação de cada doença}; sem ele, a sugestão é a popularidade."""
-    desempate = np.array([popularidade[c] for c in candidatos], dtype=float)
-    desempate = desempate / max(desempate.max(), 1)
-    resultado = {}
-    for variante in ENTRADAS:
-        por_nota = {}
-        for n in teste:
-            na_nota = entradas(n["conceitos"], variante)
-            ocultos = [g for g in n["diagnosticos"] if not any(casa(f, e) for f in g for e in na_nota)]
-            if not ocultos:
-                continue
-            if por_entrada is None:
-                sugeridas = escolher(desempate, candidatos, na_nota)
-                conhecidos = len(na_nota)
-            else:
-                vetores = [por_entrada[e] for e in na_nota if e in por_entrada]
-                conhecidos = len(vetores)
-                sugeridas = escolher(np.mean(vetores, axis=0) + 1e-6 * desempate, candidatos, na_nota) if vetores else []
-            por_nota[n["arquivo"]] = {**medir(sugeridas, ocultos, comuns), "sugestoes": sugeridas,
-                                      "conceitos": len(na_nota), "conhecidos": conhecidos}
-        resultado[variante] = por_nota
-    return resultado
+def doencas_ocultas(diagnosticos, na_nota):
+    """As doenças anotadas que não aparecem entre os conceitos de entrada."""
+    return [g for g in diagnosticos if not any(casa(f, e) for f in g for e in na_nota)]
+
+
+def sugerir_para(na_nota, candidatos, desempate, por_entrada):
+    """As sugestões para uma nota e quantos conceitos dela o método conhece. por_entrada: {conceito: pontuação de cada
+    doença}; sem ele, a sugestão é a popularidade."""
+    if por_entrada is None:
+        return escolher(desempate, candidatos, na_nota), len(na_nota)
+    vetores = [por_entrada[e] for e in na_nota if e in por_entrada]
+    if not vetores:
+        return [], 0
+    return escolher(np.mean(vetores, axis=0) + 1e-6 * desempate, candidatos, na_nota), len(vetores)
+
+
+class NotasNovas:
+    """As notas da parte k como notas novas, e o que as outras notas dizem das doenças."""
+
+    def __init__(self, k, notas, fora):
+        self.k = k
+        self.teste = [n for n in notas.values() if n["parte"] == k and n["diagnosticos"] and n["arquivo"] not in fora]
+        self.textos = set().union(*(entradas(n["conceitos"], "todos os conceitos") for n in self.teste))
+        outras = [n for n in notas.values() if n["parte"] != k]
+        self.popularidade, self.ocorrencias, self.juntos = contagens(outras)
+        self.doencas = sorted(self.popularidade)
+        self.comuns = escolher(np.array([self.popularidade[c] for c in self.doencas], dtype=float), self.doencas, [])
+
+    def avaliar(self, candidatos, por_entrada):
+        """{entrada: {nota: medidas}} de um método. candidatos e por_entrada: como em sugerir_para."""
+        desempate = np.array([self.popularidade[c] for c in candidatos], dtype=float)
+        desempate = desempate / max(desempate.max(), 1)
+        resultado = {variante: {} for variante in ENTRADAS}
+        for variante, por_nota in resultado.items():
+            for n in self.teste:
+                na_nota = entradas(n["conceitos"], variante)
+                ocultas = doencas_ocultas(n["diagnosticos"], na_nota)
+                if ocultas:
+                    sugeridas, conhecidos = sugerir_para(na_nota, candidatos, desempate, por_entrada)
+                    por_nota[n["arquivo"]] = {**medir(sugeridas, ocultas, self.comuns), "sugestoes": sugeridas,
+                                              "conceitos": len(na_nota), "conhecidos": conhecidos}
+        return resultado
+
+    def avaliar_consulta(self, triplas):
+        candidatos, _, _ = indice_das_doencas({x: 0 for o, _, d in triplas for x in (o, d)})
+        return self.avaliar(candidatos, vetores_do_grafo(triplas, candidatos, self.textos))
+
+    def avaliar_node2vec(self, triplas, rapido):
+        inicio = time.time()
+        indice, vetores = treinar_node2vec(triplas, self.k, 1 if rapido else N2V_EPOCAS)
+        candidatos, ids_doencas, inicios = indice_das_doencas(indice)
+        por_entrada = vetores_node2vec(vetores, indice_das_entradas(indice, self.textos), ids_doencas, inicios)
+        return self.avaliar(candidatos, por_entrada), {"segundos": round(time.time() - inicio, 1)}
+
+    def avaliar_kge(self, triplas, g, rotulo, rapido):
+        epocas, tentativas = (20, 1) if rapido else (retreino.MAX_EPOCAS, 3)
+        modelo, fabrica, info = treinar_kge(triplas, g, rotulo, self.k, epocas, tentativas)
+        candidatos, ids_doencas, inicios = indice_das_doencas(fabrica.entity_to_id)
+        ids_de = indice_das_entradas(fabrica.entity_to_id, self.textos)
+        por_entrada = vetores_kge(modelo, fabrica.relation_to_id, GRAFOS[g]["consultas"], ids_de, ids_doencas, inicios)
+        return self.avaliar(candidatos, por_entrada), info
 
 
 def gravar(arquivo, metodo, g, k, resultado, info=None):
-    retreino.salvar_json({"metodo": metodo, "grafo": g, "parte": k, "info": info or {}, "resultado": resultado}, arquivo)
-    pontos = [v["posicao"] is not None and v["posicao"] <= SUGESTOES for v in resultado["todos os conceitos"].values()]
-    print(f"   {metodo:24s} {GRAFOS[g]['nome'] if g else '':12s} parte {k}: acerto entre as 10 {statistics.fmean(pontos):.1%}"
-          f" em {len(pontos)} notas" + (f" ({info['segundos']} s)" if info and "segundos" in info else ""), flush=True)
+    salvar_json({"metodo": metodo, "grafo": g, "parte": k, "info": info or {}, "resultado": resultado}, arquivo)
+    acertos = [v["posicao"] is not None and v["posicao"] <= SUGESTOES for v in resultado["todos os conceitos"].values()]
+    print(f"   {metodo:24s} {GRAFOS[g]['nome'] if g else '':12s} parte {k}:"
+          f" acerto entre as 10 {statistics.fmean(acertos):.1%} em {len(acertos)} notas"
+          + (f" ({info['segundos']} s)" if info and "segundos" in info else ""), flush=True)
+
+
+def avaliar_sem_grafo(novas, pasta):
+    coocorrencia = vetores_de_coocorrencia(novas.doencas, novas.ocorrencias, novas.juntos, novas.textos)
+    for metodo, por_entrada in (("popularidade", None), ("coocorrência nas notas", coocorrencia)):
+        arquivo = os.path.join(pasta, f"{metodo.split()[0]}_parte{novas.k}.json")
+        if not os.path.exists(arquivo):
+            gravar(arquivo, metodo, None, novas.k, novas.avaliar(novas.doencas, por_entrada))
+
+
+def avaliar_com_grafo(novas, triplas, g, modelos, pasta, rapido):
+    """A consulta ao grafo g e os modelos pedidos; o que já está salvo não é refeito."""
+    for metodo in ("consulta", *(m for m in ("Node2Vec", *MODELOS) if m in modelos)):
+        arquivo = os.path.join(pasta, f"{g}_{metodo}_parte{novas.k}.json")
+        if os.path.exists(arquivo):
+            continue
+        if metodo == "consulta":
+            gravar(arquivo, "consulta ao grafo", g, novas.k, novas.avaliar_consulta(triplas))
+        elif metodo == "Node2Vec":
+            gravar(arquivo, metodo, g, novas.k, *novas.avaliar_node2vec(triplas, rapido))
+        else:
+            gravar(arquivo, metodo, g, novas.k, *novas.avaliar_kge(triplas, g, metodo, rapido))
 
 
 def avaliar(args):
     pasta = os.path.join(PASTA, "rapido") if args.rapido else PASTA
-    os.makedirs(pasta, exist_ok=True)
     notas = ler_notas()
     fora = set(ler_json(os.path.join(RAIZ, "results", "experimento5g_resultados.json"))["fora_das_medidas"])
     por_grafo = {g: triplas_por_nota(notas, g) for g in args.grafos}
-    print(f"{len(notas)} notas; {sum(1 for n in notas.values() if n['diagnosticos'] and n['arquivo'] not in fora)} "
-          f"contam na medida; ligações: " + ", ".join(f"{g} {len(set().union(*t.values()))}" for g, t in por_grafo.items()))
+    n_medidas = sum(bool(n["diagnosticos"]) and n["arquivo"] not in fora for n in notas.values())
+    print(f"{len(notas)} notas; {n_medidas} contam na medida; ligações: "
+          + ", ".join(f"{g} {len(set().union(*t.values()))}" for g, t in por_grafo.items()))
 
     for k in ([1] if args.rapido else range(1, grafo.PARTES + 1)):
         print(f"\n== Parte {k} como notas novas", flush=True)
-        treino = [n for n in notas.values() if n["parte"] != k]
-        teste = [n for n in notas.values() if n["parte"] == k and n["diagnosticos"] and n["arquivo"] not in fora]
-        popularidade, ocorrencias, juntos = contagens(treino)
-        textos = set().union(*(set(entradas(n["conceitos"], "todos os conceitos")) for n in teste))
-
-        base = sorted(popularidade)
-        ordem = np.array([popularidade[c] for c in base], dtype=float)
-        comuns = escolher(ordem, base, [])
-        for metodo, por_entrada in (("popularidade", None),
-                                    ("coocorrência nas notas", vetores_de_coocorrencia(base, ocorrencias, juntos, textos))):
-            arquivo = os.path.join(pasta, f"{metodo.split()[0]}_parte{k}.json")
-            if not os.path.exists(arquivo):
-                gravar(arquivo, metodo, None, k, avaliar_metodo(teste, base, popularidade, por_entrada, comuns))
-
+        novas = NotasNovas(k, notas, fora)
+        avaliar_sem_grafo(novas, pasta)
         for g in args.grafos:
             triplas = set().union(*(t for a, t in por_grafo[g].items() if notas[a]["parte"] != k))
-
-            arquivo = os.path.join(pasta, f"{g}_consulta_parte{k}.json")
-            if not os.path.exists(arquivo):
-                candidatos = indice_das_doencas({x: 0 for o, _, d in triplas for x in (o, d)})[0]
-                por_entrada = vetores_do_grafo(triplas, candidatos, textos)
-                gravar(arquivo, "consulta ao grafo", g, k, avaliar_metodo(teste, candidatos, popularidade, por_entrada, comuns))
-
-            arquivo = os.path.join(pasta, f"{g}_Node2Vec_parte{k}.json")
-            if not os.path.exists(arquivo) and "Node2Vec" in args.modelos:
-                inicio = time.time()
-                indice, vetores = treinar_node2vec(triplas, k, 1 if args.rapido else N2V_EPOCAS)
-                candidatos, ids_doencas, inicios = indice_das_doencas(indice)
-                por_entrada = vetores_node2vec(vetores, indice_das_entradas(indice, textos), ids_doencas, inicios)
-                gravar(arquivo, "Node2Vec", g, k, avaliar_metodo(teste, candidatos, popularidade, por_entrada, comuns),
-                       {"segundos": round(time.time() - inicio, 1)})
-
-            for rotulo in (m for m in args.modelos if m in MODELOS):
-                arquivo = os.path.join(pasta, f"{g}_{rotulo}_parte{k}.json")
-                if os.path.exists(arquivo):
-                    continue
-                modelo, fabrica_treino, info = treinar_kge(triplas, g, rotulo, k, 20 if args.rapido else retreino.MAX_EPOCAS,
-                                                           1 if args.rapido else 3)
-                candidatos, ids_doencas, inicios = indice_das_doencas(fabrica_treino.entity_to_id)
-                ids_de = indice_das_entradas(fabrica_treino.entity_to_id, textos)
-                por_entrada = vetores_kge(modelo, fabrica_treino.relation_to_id, GRAFOS[g]["consultas"], ids_de,
-                                          ids_doencas, inicios)
-                gravar(arquivo, rotulo, g, k, avaliar_metodo(teste, candidatos, popularidade, por_entrada, comuns), info)
+            avaliar_com_grafo(novas, triplas, g, args.modelos, pasta, args.rapido)
     if not args.rapido:
         comparar()
 
@@ -448,43 +476,50 @@ def intervalo(valores, sorteios):
     return float(baixo), float(alto)
 
 
-def comparar():
+def ler_resultados():
+    """{entrada: {método: {nota: medidas}}}, com o que já foi salvo."""
     linhas = collections.defaultdict(dict)
     for arquivo in sorted(glob.glob(os.path.join(PASTA, "*_parte*.json"))):
         d = ler_json(arquivo)
         rotulo = d["metodo"] + (f" ({GRAFOS[d['grafo']]['nome']})" if d["grafo"] else "")
         for variante, por_nota in d["resultado"].items():
             linhas[variante].setdefault(rotulo, {}).update(por_nota)
+    return linhas
 
-    gerador = np.random.default_rng(0)
-    saida = {}
-    for variante, metodos in linhas.items():
+
+def resumir_metodo(r, referencia, sorteios):
+    """As medidas de um método. r e referencia: o que ele e a coocorrência conseguiram nas mesmas notas."""
+    acerto = {k: [float(x["posicao"] is not None and x["posicao"] <= k) for x in r] for k in POSICOES}
+    resumo = {"acerto": {str(k): statistics.fmean(v) for k, v in acerto.items()},
+              "intervalo_10": list(intervalo(acerto[SUGESTOES], sorteios)),
+              "doencas_achadas": statistics.fmean(x["cobertura"] for x in r),
+              "acerto_fora_das_comuns": statistics.fmean(float(x["fora_dos_comuns"]) for x in r),
+              "conceitos_conhecidos": statistics.fmean(x["conhecidos"] / max(x["conceitos"], 1) for x in r)}
+    if referencia:
+        diferenca = [a - float(x["posicao"] is not None) for a, x in zip(acerto[SUGESTOES], referencia)]
+        resumo["diferenca_para_coocorrencia"] = [statistics.fmean(diferenca), *intervalo(diferenca, sorteios)]
+    return resumo
+
+
+def comparar():
+    gerador, saida = np.random.default_rng(0), {}
+    for variante, metodos in ler_resultados().items():
         notas = sorted(set.intersection(*(set(m) for m in metodos.values())))
         sorteios = gerador.integers(0, len(notas), (REAMOSTRAS, len(notas)))
         print(f"\n== {variante}: {len(notas)} notas novas (acerto: alguma doença anotada entre as sugestões)")
-        print(f"   {'':34s} {'1ª':>6s} {'3':>6s} {'5':>6s} {'10':>6s} {'intervalo de 95%':>16s} {'achadas':>8s} {'fora das comuns':>16s}")
-        referencia = [metodos["coocorrência nas notas"][a] for a in notas] if "coocorrência nas notas" in metodos else None
+        print(f"   {'':34s} {'1ª':>6s} {'3':>6s} {'5':>6s} {'10':>6s} {'intervalo de 95%':>16s} {'achadas':>8s}"
+              f" {'fora das comuns':>16s}")
+        nas_notas = {m: [por_nota[a] for a in notas] for m, por_nota in metodos.items()}
         saida[variante] = {"notas": len(notas), "metodos": {}}
-        ordem = sorted(metodos, key=lambda m: -statistics.fmean(
-            metodos[m][a]["posicao"] is not None for a in notas))
-        for m in ordem:
-            r = [metodos[m][a] for a in notas]
-            acerto = {k: [float(x["posicao"] is not None and x["posicao"] <= k) for x in r] for k in POSICOES}
-            cobertura = [x["cobertura"] for x in r]
-            fora = [float(x["fora_dos_comuns"]) for x in r]
-            baixo, alto = intervalo(acerto[SUGESTOES], sorteios)
-            print(f"   {m:34s} " + " ".join(f"{statistics.fmean(acerto[k]):6.1%}" for k in POSICOES)
-                  + f" {f'{baixo:.1%} a {alto:.1%}':>16s} {statistics.fmean(cobertura):8.1%} {statistics.fmean(fora):16.1%}")
-            linha = {"acerto": {str(k): statistics.fmean(acerto[k]) for k in POSICOES}, "intervalo_10": [baixo, alto],
-                     "doencas_achadas": statistics.fmean(cobertura), "acerto_fora_das_comuns": statistics.fmean(fora),
-                     "conceitos_conhecidos": statistics.fmean(x["conhecidos"] / max(x["conceitos"], 1) for x in r)}
-            if referencia is not None:
-                base = [float(x["posicao"] is not None) for x in referencia]
-                dif = [a - b for a, b in zip(acerto[SUGESTOES], base)]
-                linha["diferenca_para_coocorrencia"] = [statistics.fmean(dif), *intervalo(dif, sorteios)]
-            saida[variante]["metodos"][m] = linha
-    retreino.salvar_json(saida, SAIDA_JSON)
-    print(f"\nResultados em {os.path.relpath(SAIDA_JSON, RAIZ)}")
+        for m in sorted(nas_notas, key=lambda m: -statistics.fmean(x["posicao"] is not None for x in nas_notas[m])):
+            r = resumir_metodo(nas_notas[m], nas_notas.get("coocorrência nas notas"), sorteios)
+            saida[variante]["metodos"][m] = r
+            baixo, alto = r["intervalo_10"]
+            print(f"   {m:34s} " + " ".join(f"{v:6.1%}" for v in r["acerto"].values())
+                  + f" {f'{baixo:.1%} a {alto:.1%}':>16s} {r['doencas_achadas']:8.1%}"
+                  f" {r['acerto_fora_das_comuns']:16.1%}")
+    salvar_json(saida, SAIDA_JSON)
+    print(f"\nResultados em {relativo(SAIDA_JSON)}")
 
 
 # O uso numa nota nova
@@ -497,11 +532,10 @@ def treinar_final(args):
     notas = ler_notas()
     triplas = set().union(*triplas_por_nota(notas, args.grafo).values())
     modelo, fabrica, info = treinar_kge(triplas, args.grafo, args.modelo, 0, retreino.MAX_EPOCAS)
-    os.makedirs(os.path.dirname(caminho_final(args.grafo, args.modelo, "")), exist_ok=True)
-    torch.save(modelo, caminho_final(args.grafo, args.modelo, "modelo.pt"))
     popularidade, _, _ = contagens(notas.values())
-    retreino.salvar_json({"entidades": fabrica.entity_to_id, "relacoes": fabrica.relation_to_id,
-                          "popularidade": popularidade, "info": info}, caminho_final(args.grafo, args.modelo, "mapas.json"))
+    salvar_json({"entidades": fabrica.entity_to_id, "relacoes": fabrica.relation_to_id,
+                 "popularidade": popularidade, "info": info}, caminho_final(args.grafo, args.modelo, "mapas.json"))
+    torch.save(modelo, caminho_final(args.grafo, args.modelo, "modelo.pt"))
     print(f"Modelo final: {len(triplas)} ligações, MRR de validação {info['mrr_validacao']:.4f}")
 
 
@@ -518,47 +552,56 @@ def marcar_conceitos(texto):
     return grafo.ajustar_as_palavras(texto, spans)
 
 
+def ler_texto(arquivo):
+    if arquivo.endswith(".xml"):
+        return ner.texto_cru(arquivo)
+    with open(arquivo, encoding="utf-8") as f:
+        return f.read()
+
+
+def conferir_sugestoes(arquivo, sugeridas, na_nota):
+    """Nas anotações da nota: quantas doenças não estavam entre os conceitos usados, quantas delas foram sugeridas e a
+    posição da primeira."""
+    ocultas = doencas_ocultas(diagnosticos_anotados(arquivo), na_nota)
+    sugeridas_da_doenca = [[i for i, s in enumerate(sugeridas, 1) if any(casa(s, f) for f in g)] for g in ocultas]
+    achadas = [posicoes[0] for posicoes in sugeridas_da_doenca if posicoes]
+    return len(ocultas), len(achadas), min(achadas, default="—")
+
+
 def sugerir(args):
     """As sugestões para uma nota nova. Grava num arquivo, porque a saída tem conceitos da nota."""
     mapas = ler_json(caminho_final(args.grafo, args.modelo, "mapas.json"))
     modelo = torch.load(caminho_final(args.grafo, args.modelo, "modelo.pt"), weights_only=False)
-    xml = args.arquivo.endswith(".xml")
-    if xml:
-        texto = ner.texto_cru(args.arquivo)
-    else:
-        with open(args.arquivo, encoding="utf-8") as f:
-            texto = f.read()
-    inicio = time.time()
-    conceitos = conceitos_da_nota(texto, marcar_conceitos(texto))
-    na_nota = entradas(conceitos, "todos os conceitos")
+    texto, inicio = ler_texto(args.arquivo), time.time()
+    na_nota = entradas(conceitos_da_nota(texto, marcar_conceitos(texto)), "todos os conceitos")
     candidatos, ids_doencas, inicios = indice_das_doencas(mapas["entidades"])
     ids_de = indice_das_entradas(mapas["entidades"], set(na_nota))
     por_entrada = vetores_kge(modelo, mapas["relacoes"], GRAFOS[args.grafo]["consultas"], ids_de, ids_doencas, inicios)
     conhecidos = [e for e in na_nota if e in por_entrada]
     if not conhecidos:
         sys.exit("O modelo não conhece nenhum conceito desta nota.")
-    pontos = np.mean([por_entrada[e] for e in conhecidos], axis=0)
-    sugeridas = escolher(pontos, candidatos, na_nota)
+    sugeridas = escolher(np.mean([por_entrada[e] for e in conhecidos], axis=0), candidatos, na_nota)
 
-    linhas = [f"Nota: {os.path.basename(args.arquivo)}",
-              f"Conceitos usados: {len(conhecidos)} de {len(na_nota)} marcados ({time.time() - inicio:.1f} s)",
-              "", f"Diagnósticos a considerar ({GRAFOS[args.grafo]['nome']}, {args.modelo}):"]
+    nome, segundos = os.path.basename(args.arquivo), time.time() - inicio
+    linhas = [f"Nota: {nome}", f"Conceitos usados: {len(conhecidos)} de {len(na_nota)} marcados ({segundos:.1f} s)", "",
+              f"Diagnósticos a considerar ({GRAFOS[args.grafo]['nome']}, {args.modelo}):"]
     for i, s in enumerate(sugeridas, 1):
         j = candidatos.index(s)
         pesos = sorted(conhecidos, key=lambda e: -por_entrada[e][j])[:3]
         linhas.append(f"  {i:2d}. {s}  (por causa de: {', '.join(pesos)})")
-    if xml:
-        ocultos = [g for g in diagnosticos_anotados(args.arquivo) if not any(casa(f, e) for f in g for e in na_nota)]
-        achados = sum(any(casa(s, f) for s in sugeridas for f in g) for g in ocultos)
-        linhas += ["", f"Doenças anotadas na nota: {len(ocultos)}; entre as sugestões: {achados}"]
-    saida = args.saida or os.path.join(PASTA, f"sugestoes_{os.path.splitext(os.path.basename(args.arquivo))[0]}.txt")
+    resumo = None
+    if args.arquivo.endswith(".xml"):
+        anotadas, achadas, primeira = conferir_sugestoes(args.arquivo, sugeridas, na_nota)
+        linhas += ["", f"Doenças anotadas na nota: {anotadas}; entre as sugestões: {achadas}"]
+        resumo = f"Doenças anotadas: {anotadas}; entre as sugestões: {achadas}; primeira na posição {primeira}"
+
+    saida = args.saida or os.path.join(PASTA, f"sugestoes_{os.path.splitext(nome)[0]}.txt")
     os.makedirs(os.path.dirname(saida), exist_ok=True)
     with open(saida, "w", encoding="utf-8") as f:
         f.write("\n".join(linhas) + "\n")
-    print(f"Sugestões em {os.path.relpath(saida, RAIZ)} ({len(conhecidos)} conceitos usados, {time.time() - inicio:.1f} s)")
-    if xml:
-        print(f"Doenças anotadas: {len(ocultos)}; entre as sugestões: {achados}; primeira na posição "
-              f"{next((i for i, s in enumerate(sugeridas, 1) if any(casa(s, f) for g in ocultos for f in g)), '—')}")
+    print(f"Sugestões em {relativo(saida)} ({len(conhecidos)} conceitos usados, {segundos:.1f} s)")
+    if resumo:
+        print(resumo)
 
 
 def main():
@@ -571,22 +614,22 @@ def main():
     a.add_argument("--grafos", nargs="+", choices=list(GRAFOS), default=list(GRAFOS))
     a.add_argument("--modelos", nargs="+", choices=[*MODELOS, "Node2Vec"], default=[*MODELOS, "Node2Vec"])
     partes.add_parser("comparar", help="a tabela final, com o que já foi salvo")
-    for nome, ajuda in (("treinar", "treina o modelo final com todas as notas"), ("sugerir", "sugestões para uma nota nova")):
-        p = partes.add_parser(nome, help=ajuda)
+    t = partes.add_parser("treinar", help="treina o modelo final com todas as notas")
+    s = partes.add_parser("sugerir", help="sugestões para uma nota nova")
+    s.add_argument("arquivo", help="a nota, em .txt ou no .xml do SemClinBr")
+    s.add_argument("--saida", help="arquivo com as sugestões (padrão: results/experimento7/)")
+    for p in (t, s):
         p.add_argument("--grafo", choices=list(GRAFOS), default=MODELO_FINAL[0])
         p.add_argument("--modelo", choices=list(MODELOS), default=MODELO_FINAL[1])
-        if nome == "sugerir":
-            p.add_argument("arquivo", help="a nota, em .txt ou no .xml do SemClinBr")
-            p.add_argument("--saida", help="arquivo com as sugestões (padrão: results/experimento7/)")
     args = argumentos.parse_args()
 
-    sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
-    logging.getLogger("pykeen").setLevel(logging.ERROR)
-    logging.getLogger("torch_max_mem").setLevel(logging.ERROR)
-    warnings.filterwarnings("ignore", category=UserWarning)
+    preparar_terminal()
     torch.set_num_threads(args.threads)
     print(f"PyKEEN {pykeen.get_version()} | PyTorch {torch.__version__} | {args.threads} núcleos")
-    {"avaliar": avaliar, "comparar": lambda _: comparar(), "treinar": treinar_final, "sugerir": sugerir}[args.parte](args)
+    if args.parte == "comparar":
+        comparar()
+    else:
+        {"avaliar": avaliar, "treinar": treinar_final, "sugerir": sugerir}[args.parte](args)
 
 
 if __name__ == "__main__":

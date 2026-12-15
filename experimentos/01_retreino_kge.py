@@ -4,8 +4,8 @@ Experimento 1: treino de TransE, ComplEx e RotatE no grafo das anotações, com 
 Divide as triplas em treino, validação e teste (80/10/10, semente 42), escolhe a configuração de cada modelo pelo MRR da
 validação (semente 0) e avalia a escolhida no teste com as sementes 0 a 4. As triplas vêm direto dos XMLs.
 
-Grades: basica (perda por margem ou softplus; 1 ou 16 negativos; taxa 0,001) e ampliada (mais a perda NSSA, 64 negativos,
-a taxa 0,01 e o TransE com 128 dimensões).
+Grades: basica (perda por margem ou softplus; 1 ou 16 negativos; taxa 0,001) e ampliada (mais a perda NSSA, 64
+negativos, a taxa 0,01 e o TransE com 128 dimensões).
 
 Saídas, com o prefixo experimento1 ou experimento1_ampliado:
     results/<prefixo>_resultados.json
@@ -19,13 +19,10 @@ import argparse
 import glob
 import itertools
 import json
-import logging
 import os
 import platform
 import statistics
-import sys
 import time
-import warnings
 import xml.etree.ElementTree as ET
 
 import numpy as np
@@ -35,7 +32,8 @@ from pykeen.evaluation import RankBasedEvaluator
 from pykeen.pipeline import pipeline
 from pykeen.triples import TriplesFactory
 
-RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from comum import RAIZ, ler_json, preparar_terminal, relativo, salvar_json
+
 PASTA_XML = os.path.join(RAIZ, "data", "raw")
 
 GRADES = {
@@ -102,8 +100,9 @@ def metricas(resultado):
     return saida
 
 
-def treinar(modelo, dimensao, perda, negativos, taxa, semente, treino, validacao, max_epocas):
-    """Treina com parada antecipada e devolve o modelo com os pesos da melhor época."""
+def treinar(modelo, dimensao, config, semente, treino, validacao, max_epocas):
+    """Treina com parada antecipada e devolve o modelo com os pesos da melhor época.
+    config: {"perda", "negativos", "taxa"}."""
     inicio = time.time()
     resultado = pipeline(
         training=treino,
@@ -111,10 +110,10 @@ def treinar(modelo, dimensao, perda, negativos, taxa, semente, treino, validacao
         testing=validacao,  # a avaliação de teste é feita depois, com os pesos da melhor época
         model=modelo,
         model_kwargs=dict(embedding_dim=dimensao),
-        loss=perda,
+        loss=config["perda"],
         negative_sampler="basic",
-        negative_sampler_kwargs=dict(num_negs_per_pos=negativos),
-        optimizer_kwargs=dict(lr=taxa),
+        negative_sampler_kwargs=dict(num_negs_per_pos=config["negativos"]),
+        optimizer_kwargs=dict(lr=config["taxa"]),
         training_kwargs=dict(num_epochs=max_epocas, batch_size=LOTE, use_tqdm=False),
         stopper="early",
         stopper_kwargs=dict(PARADA),
@@ -125,7 +124,7 @@ def treinar(modelo, dimensao, perda, negativos, taxa, semente, treino, validacao
     parada = resultado.stopper
     caminho = getattr(parada, "best_model_path", None)
     if caminho is not None and caminho.is_file():
-        # Chegou ao máximo de épocas sem parar: o PyKEEN não recarrega os pesos sozinho.
+        # chegou ao máximo de épocas sem parar: o PyKEEN não recarrega os pesos sozinho
         resultado.model.load_state_dict(torch.load(caminho, weights_only=False))
         caminho.unlink()
     info = {
@@ -162,7 +161,7 @@ def salvar_vetores(modelo, treino, pasta, rotulo, semente):
         rotulos[indice] = entidade
     caminho = os.path.join(pasta, f"{rotulo}_semente{semente}.npz")
     np.savez_compressed(caminho, ids=np.array(rotulos), vetores=vetores)
-    return os.path.relpath(caminho, RAIZ)
+    return relativo(caminho)
 
 
 def resumir(valores):
@@ -178,12 +177,6 @@ def referencia_ao_acaso(n):
             "Hits@1": 1 / n, "Hits@3": 3 / n, "Hits@10": 10 / n, "AMRI": 0.0}
 
 
-def salvar_json(dados, caminho):
-    os.makedirs(os.path.dirname(caminho), exist_ok=True)
-    with open(caminho, "w", encoding="utf-8") as f:
-        json.dump(dados, f, ensure_ascii=False, indent=2)
-
-
 def chave_execucao(registro):
     """Modelo, configuração e semente de uma execução (na seleção, a semente fica None)."""
     return tuple(registro.get(k) for k in ("modelo", "dimensao", "perda", "negativos", "taxa", "semente"))
@@ -193,11 +186,10 @@ def execucoes_salvas(dados, caminho):
     """As execuções sem erro já gravadas no JSON de uma rodada interrompida, se o protocolo for o mesmo."""
     if not os.path.isfile(caminho):
         return {}
-    with open(caminho, encoding="utf-8") as f:
-        anterior = json.load(f)
+    anterior = ler_json(caminho)
     for campo in ("grade", "versoes", "protocolo", "triplas"):
         if anterior.get(campo) != json.loads(json.dumps(dados[campo])):
-            raise ValueError(f"o campo {campo} de {os.path.relpath(caminho, RAIZ)} é outro; não dá para retomar")
+            raise ValueError(f"o campo {campo} de {relativo(caminho)} é outro; não dá para retomar")
     return {chave_execucao(r): r for r in anterior["selecao"] + anterior["final"] if "erro" not in r}
 
 
@@ -213,7 +205,8 @@ def modo_rapido(treino, validacao, teste, nome_grade="basica"):
     print("Os números abaixo servem só para conferir o código; não são resultados.\n")
     estimativas = {}
     for rotulo, modelo_pykeen, dimensao in grade["modelos"]:
-        modelo, info = treinar(modelo_pykeen, dimensao, "softplus", 16, 0.001, 0, treino, validacao, epocas)
+        config = {"perda": "softplus", "negativos": 16, "taxa": 0.001}
+        modelo, info = treinar(modelo_pykeen, dimensao, config, 0, treino, validacao, epocas)
         total, por_relacao = avaliar_teste(modelo, treino, validacao, teste)
         por_epoca = info["segundos"] / max(info["epocas_treinadas"], 1)
         estimativas[rotulo] = por_epoca
@@ -231,101 +224,134 @@ def modo_rapido(treino, validacao, teste, nome_grade="basica"):
     print(f"   pior caso, todas as execuções até {MAX_EPOCAS} épocas: {pior / 3600:.1f} h")
 
 
-def modo_completo(nome_grade, treino, validacao, teste, prefixo=None, extras=None, retomar=False):
-    """Seleção e avaliação final da grade. Com prefixo e extras, o experimento 6 usa o mesmo protocolo em outro grafo."""
-    grade = GRADES[nome_grade]
-    prefixo = prefixo or grade["prefixo"]
-    saida_json = os.path.join(RAIZ, "results", f"{prefixo}_resultados.json")
-    pasta_vetores = os.path.join(RAIZ, "results", f"{prefixo}_vetores")
-    configuracoes = [{"perda": p, "negativos": n, "taxa": t}
-                     for p, n, t in itertools.product(grade["perdas"], grade["negativos"], grade["taxas"])]
-    dados = {
-        "grade": nome_grade,
-        "versoes": {"python": platform.python_version(), "pykeen": pykeen.get_version(),
-                    "torch": torch.__version__},
-        "protocolo": {"divisao": DIVISAO, "semente_divisao": SEMENTE_DIVISAO, "lote": LOTE,
-                      "max_epocas": MAX_EPOCAS, "parada_antecipada": PARADA,
-                      "modelos": grade["modelos"], "configuracoes": configuracoes,
-                      "semente_selecao": SEMENTE_SELECAO, "sementes_finais": SEMENTES_FINAIS},
-        "triplas": {"treino": treino.num_triples, "validacao": validacao.num_triples,
-                    "teste": teste.num_triples, "entidades": treino.num_entities},
-        "referencia_ao_acaso": referencia_ao_acaso(treino.num_entities),
-        **(extras or {}),
-        "selecao": [], "final": [], "resumo": {},
-    }
-    salvas = execucoes_salvas(dados, saida_json) if retomar else {}
-    print(f"Grade {nome_grade}: {len(configuracoes)} configurações por modelo,"
-          f" {len(grade['modelos'])} modelos")
-    if retomar:
-        print(f"Retomada: {len(salvas)} execuções já salvas em {os.path.relpath(saida_json, RAIZ)}")
-    for rotulo, modelo_pykeen, dimensao in grade["modelos"]:
+class Rodada:
+    """Seleção e avaliação final dos modelos de uma grade. O JSON é gravado a cada execução."""
+
+    def __init__(self, nome_grade, divisao, prefixo, extras, retomar):
+        self.grade = GRADES[nome_grade]
+        self.treino, self.validacao, self.teste = divisao
+        prefixo = prefixo or self.grade["prefixo"]
+        self.saida_json = os.path.join(RAIZ, "results", f"{prefixo}_resultados.json")
+        self.pasta_vetores = os.path.join(RAIZ, "results", f"{prefixo}_vetores")
+        self.configuracoes = [{"perda": p, "negativos": n, "taxa": t} for p, n, t in itertools.product(
+            self.grade["perdas"], self.grade["negativos"], self.grade["taxas"])]
+        self.dados = self.dados_iniciais(nome_grade, extras or {})
+        self.salvas = execucoes_salvas(self.dados, self.saida_json) if retomar else {}
+
+    def dados_iniciais(self, nome_grade, extras):
+        return {
+            "grade": nome_grade,
+            "versoes": {"python": platform.python_version(), "pykeen": pykeen.get_version(),
+                        "torch": torch.__version__},
+            "protocolo": {"divisao": DIVISAO, "semente_divisao": SEMENTE_DIVISAO, "lote": LOTE,
+                          "max_epocas": MAX_EPOCAS, "parada_antecipada": PARADA,
+                          "modelos": self.grade["modelos"], "configuracoes": self.configuracoes,
+                          "semente_selecao": SEMENTE_SELECAO, "sementes_finais": SEMENTES_FINAIS},
+            "triplas": {"treino": self.treino.num_triples, "validacao": self.validacao.num_triples,
+                        "teste": self.teste.num_triples, "entidades": self.treino.num_entities},
+            "referencia_ao_acaso": referencia_ao_acaso(self.treino.num_entities),
+            **extras,
+            "selecao": [], "final": [], "resumo": {},
+        }
+
+    def salvar(self):
+        salvar_json(self.dados, self.saida_json)
+
+    def executar(self):
+        for rotulo, modelo_pykeen, dimensao in self.grade["modelos"]:
+            config = self.selecionar(rotulo, modelo_pykeen, dimensao)
+            if config is None:
+                print(f"   nenhuma configuração do {rotulo} terminou; modelo fora do resumo")
+                continue
+            execucoes = self.avaliar_sementes(rotulo, modelo_pykeen, dimensao, config)
+            self.dados["resumo"][rotulo] = resumo_do_modelo(dimensao, config, execucoes)
+            self.salvar()
+        return self.dados
+
+    def selecionar(self, rotulo, modelo_pykeen, dimensao):
+        """A configuração de maior MRR na validação, ou None se nenhuma terminou."""
         print(f"\n== {rotulo} (dimensão {dimensao}): seleção da configuração (semente {SEMENTE_SELECAO})")
         candidatos = []
-        for c in configuracoes:
+        for c in self.configuracoes:
             registro = {"modelo": rotulo, "dimensao": dimensao, **c}
-            salva = salvas.get(chave_execucao(registro))
-            if salva is not None:  # treinada antes da interrupção
-                candidatos.append(salva)
-                dados["selecao"].append(salva)
+            salva = self.salvas.get(chave_execucao(registro))
+            if salva is not None:
+                self.dados["selecao"].append(salva)
                 print(f"   {descricao(c)}: MRR validação {salva['mrr_validacao']:.4f} (já salva)")
-                continue
-            try:
-                _, info = treinar(modelo_pykeen, dimensao, c["perda"], c["negativos"], c["taxa"],
-                                  SEMENTE_SELECAO, treino, validacao, MAX_EPOCAS)
-                registro.update(info)
-                if info["mrr_validacao"] is None:
-                    raise ValueError("a parada antecipada não registrou nenhum MRR de validação")
-                candidatos.append(registro)
-                print(f"   {descricao(c)}: MRR validação {info['mrr_validacao']:.4f}"
-                      f" (melhor época {info['melhor_epoca']}, {info['epocas_treinadas']} épocas, {info['segundos']} s)")
-            except Exception as erro:  # registra a falha em vez de contar como zero
-                registro["erro"] = repr(erro)
-                print(f"   {descricao(c)}: FALHOU ({erro})")
-            dados["selecao"].append(registro)
-            salvar_json(dados, saida_json)
+            else:
+                self.testar_configuracao(modelo_pykeen, registro)
+                self.dados["selecao"].append(registro)
+                self.salvar()
+            candidatos.append(salva or registro)
+        candidatos = [c for c in candidatos if "erro" not in c]
         if not candidatos:
-            print(f"   nenhuma configuração do {rotulo} terminou; modelo fora do resumo")
-            continue
+            return None
         escolhida = max(candidatos, key=lambda r: r["mrr_validacao"])
         config = {k: escolhida[k] for k in ("perda", "negativos", "taxa")}
         print(f"   escolhida: {descricao(config)}")
+        return config
 
+    def testar_configuracao(self, modelo_pykeen, registro):
+        """Completa o registro com o treino de seleção; uma falha fica no campo "erro"."""
+        try:
+            _, info = treinar(modelo_pykeen, registro["dimensao"], registro, SEMENTE_SELECAO, self.treino,
+                              self.validacao, MAX_EPOCAS)
+            registro.update(info)
+            if info["mrr_validacao"] is None:
+                raise ValueError("a parada antecipada não registrou nenhum MRR de validação")
+            print(f"   {descricao(registro)}: MRR validação {info['mrr_validacao']:.4f}"
+                  f" (melhor época {info['melhor_epoca']}, {info['epocas_treinadas']} épocas, {info['segundos']} s)")
+        except Exception as erro:  # uma falha não pode perder as horas de treino já gravadas
+            registro["erro"] = repr(erro)
+            print(f"   {descricao(registro)}: FALHOU ({erro})")
+
+    def avaliar_sementes(self, rotulo, modelo_pykeen, dimensao, config):
+        """As execuções da configuração escolhida que terminaram, avaliadas no teste."""
         print(f"== {rotulo}: avaliação final no teste (sementes {list(SEMENTES_FINAIS)})")
         execucoes = []
         for semente in SEMENTES_FINAIS:
             registro = {"modelo": rotulo, "dimensao": dimensao, **config, "semente": semente}
-            salva = salvas.get(chave_execucao(registro))
+            salva = self.salvas.get(chave_execucao(registro))
             if salva is not None:
-                execucoes.append(salva)
-                dados["final"].append(salva)
+                self.dados["final"].append(salva)
                 print(f"   semente {semente}: MRR {salva['teste']['MRR']:.4f} (já salva)")
-                continue
-            try:
-                modelo, info = treinar(modelo_pykeen, dimensao, config["perda"], config["negativos"],
-                                       config["taxa"], semente, treino, validacao, MAX_EPOCAS)
-                total, por_relacao = avaliar_teste(modelo, treino, validacao, teste)
-                registro.update(info, teste=total, teste_por_relacao=por_relacao,
-                                vetores=salvar_vetores(modelo, treino, pasta_vetores, rotulo, semente))
-                execucoes.append(registro)
-                print(f"   semente {semente}: MRR {total['MRR']:.4f} | Hits@10 {total['Hits@10']:.4f}"
-                      f" | AMRI {total['AMRI']:.4f} (melhor época {info['melhor_epoca']}, {info['segundos']} s)")
-            except Exception as erro:
-                registro["erro"] = repr(erro)
-                print(f"   semente {semente}: FALHOU ({erro})")
-            dados["final"].append(registro)
-            salvar_json(dados, saida_json)
+            else:
+                self.avaliar_semente(modelo_pykeen, registro)
+                self.dados["final"].append(registro)
+                self.salvar()
+            execucoes.append(salva or registro)
+        return [e for e in execucoes if "erro" not in e]
 
-        relacoes = sorted(execucoes[0]["teste_por_relacao"]) if execucoes else []
-        dados["resumo"][rotulo] = {
-            "dimensao": dimensao,
-            "configuracao": config,
-            "execucoes_validas": len(execucoes),
-            "teste": {m: resumir([e["teste"][m] for e in execucoes]) for m in CHAVES_RESUMO},
-            "teste_por_relacao": {r: {m: resumir([e["teste_por_relacao"][r][m] for e in execucoes])
-                                      for m in CHAVES_RESUMO} for r in relacoes},
-        }
-        salvar_json(dados, saida_json)
+    def avaliar_semente(self, modelo_pykeen, registro):
+        """Completa o registro com o treino e a avaliação no teste; uma falha fica no campo "erro"."""
+        semente = registro["semente"]
+        try:
+            modelo, info = treinar(modelo_pykeen, registro["dimensao"], registro, semente, self.treino, self.validacao,
+                                   MAX_EPOCAS)
+            total, por_relacao = avaliar_teste(modelo, self.treino, self.validacao, self.teste)
+            vetores = salvar_vetores(modelo, self.treino, self.pasta_vetores, registro["modelo"], semente)
+            registro.update(info, teste=total, teste_por_relacao=por_relacao, vetores=vetores)
+            print(f"   semente {semente}: MRR {total['MRR']:.4f} | Hits@10 {total['Hits@10']:.4f}"
+                  f" | AMRI {total['AMRI']:.4f} (melhor época {info['melhor_epoca']}, {info['segundos']} s)")
+        except Exception as erro:  # uma falha não pode perder as horas de treino já gravadas
+            registro["erro"] = repr(erro)
+            print(f"   semente {semente}: FALHOU ({erro})")
 
+
+def resumo_do_modelo(dimensao, config, execucoes):
+    """Média e desvio de cada métrica entre as sementes."""
+    relacoes = sorted(execucoes[0]["teste_por_relacao"]) if execucoes else []
+    return {
+        "dimensao": dimensao,
+        "configuracao": config,
+        "execucoes_validas": len(execucoes),
+        "teste": {m: resumir([e["teste"][m] for e in execucoes]) for m in CHAVES_RESUMO},
+        "teste_por_relacao": {r: {m: resumir([e["teste_por_relacao"][r][m] for e in execucoes])
+                                  for m in CHAVES_RESUMO} for r in relacoes},
+    }
+
+
+def imprimir_resumo(dados):
     print("\n== Resumo no teste (média ± desvio padrão entre as sementes)")
     acaso = dados["referencia_ao_acaso"]
     print(f"   {'acaso':10s} MRR {acaso['MRR']:.4f} | Hits@10 {acaso['Hits@10']:.4f} | AMRI 0")
@@ -337,7 +363,19 @@ def modo_completo(nome_grade, treino, validacao, teste, prefixo=None, extras=Non
               f" | Hits@10 {t['Hits@10']['media']:.4f} ± {t['Hits@10']['desvio']:.4f}"
               f" | AMRI {t['AMRI']['media']:.4f} ({r['execucoes_validas']} execuções válidas;"
               f" {descricao(r['configuracao'])})")
-    print(f"\nResultados completos em {os.path.relpath(saida_json, RAIZ)}")
+
+
+def modo_completo(nome_grade, divisao, prefixo=None, extras=None, retomar=False):
+    """Seleção e avaliação final da grade. divisao: (treino, validação, teste). Com prefixo e extras, o experimento 6
+    usa o mesmo protocolo em outro grafo."""
+    rodada = Rodada(nome_grade, divisao, prefixo, extras, retomar)
+    print(f"Grade {nome_grade}: {len(rodada.configuracoes)} configurações por modelo,"
+          f" {len(rodada.grade['modelos'])} modelos")
+    if retomar:
+        print(f"Retomada: {len(rodada.salvas)} execuções já salvas em {relativo(rodada.saida_json)}")
+    dados = rodada.executar()
+    imprimir_resumo(dados)
+    print(f"\nResultados completos em {relativo(rodada.saida_json)}")
     return dados
 
 
@@ -349,10 +387,7 @@ def main():
                             help="núcleos de CPU usados pelo PyTorch (padrão: metade)")
     args = argumentos.parse_args()
 
-    sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
-    logging.getLogger("pykeen").setLevel(logging.ERROR)
-    logging.getLogger("torch_max_mem").setLevel(logging.ERROR)
-    warnings.filterwarnings("ignore", category=UserWarning)
+    preparar_terminal()
     torch.set_num_threads(args.threads)
 
     triplas = ler_triplas(PASTA_XML)
@@ -365,7 +400,7 @@ def main():
     if args.rapido:
         modo_rapido(treino, validacao, teste, args.grade)
     else:
-        modo_completo(args.grade, treino, validacao, teste)
+        modo_completo(args.grade, (treino, validacao, teste))
 
 
 if __name__ == "__main__":

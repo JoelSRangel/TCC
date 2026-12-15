@@ -20,18 +20,15 @@ Uso (com o Ollama rodando):
 """
 import argparse
 import collections
-import csv
 import functools
-import importlib.util
 import json
 import os
 import random
-import re
 import sys
 import time
-import urllib.error
 
-RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from comum import RAIZ, carregar, ler_json, ler_jsonl, relativo
+
 PASTA = os.path.join(RAIZ, "results", "experimento5f")
 SAIDA_JSON = os.path.join(RAIZ, "results", "experimento5f_resultados.json")
 PLANILHA_TRATA = os.path.join(RAIZ, "results", "experimento5f_trata_para_conferir.csv")
@@ -58,18 +55,10 @@ MEDIDAS_COMPARADAS = {"anotadas achadas": ("achadas", "anotadas"), "batem c/ ano
                       "negações": ("negacoes_achadas", "negacoes")}
 REAMOSTRAS = 2000
 
-
-def carregar(nome, arquivo):
-    spec = importlib.util.spec_from_file_location(nome, os.path.join(RAIZ, "experimentos", arquivo))
-    modulo = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(modulo)
-    return modulo
-
-
 # Notas de teste, medidas e formas de referência: as do teste do experimento 5e (e, por ele, do 5d)
-ligacoes = carregar("ligacoes", "05e_modelo_de_ligacoes.py")
+ligacoes = carregar("05e_modelo_de_ligacoes.py")
 grafo, ner, piloto = ligacoes.grafo, ligacoes.ner, ligacoes.piloto
-conferir_5d = carregar("conferir_5d", "05d_conferir_relacoes.py")
+conferencia = carregar("05d_conferir_relacoes.py")
 
 PROMPT = """Você é um especialista em informática clínica. Leia a nota clínica abaixo, escrita em \
 português por profissionais de saúde, e extraia as relações entre os conceitos clínicos que ela contém.
@@ -167,10 +156,8 @@ def nota_marcada(item):
 
 def notas_de_teste():
     """As 50 notas de teste do 5e, marcadas, com as relações anotadas."""
-    with open(ligacoes.SAIDA_JSON, encoding="utf-8") as f:
-        arquivos = json.load(f)["protocolo"]["notas_teste"]
-    with open(grafo.arquivo_conceitos(1), encoding="utf-8") as f:
-        itens = {n["arquivo"]: n for n in json.load(f)["notas"]}
+    arquivos = ler_json(ligacoes.SAIDA_JSON)["protocolo"]["notas_teste"]
+    itens = {n["arquivo"]: n for n in ler_json(grafo.arquivo_conceitos(1))["notas"]}
     return [{**nota_marcada(itens[a]),
              "relacoes_entre_conceitos": ligacoes.relacoes_entre_conceitos(os.path.join(piloto.PASTA_XML, a))}
             for a in arquivos]
@@ -222,135 +209,104 @@ def pedidos(n, com_exemplos):
             for a, b in grafo.pedacos(n["texto"], mencoes)]
 
 
-def pensa(modelo, host):
-    """Se o modelo pensa antes de responder (aí ele roda sem pensar, como os outros)."""
-    return "thinking" in piloto.chamar(f"{host}/api/show", {"model": modelo}).get("capabilities", [])
+class Modelo:
+    """Um modelo do Ollama. Os que pensam antes de responder rodam sem pensar, como os outros."""
 
+    def __init__(self, nome, host):
+        self.nome, self.host = nome, host
+        self.sem_pensar = "thinking" in piloto.chamar(f"{host}/api/show", {"model": nome}).get("capabilities", [])
+        self.opcoes = {"think": False} if self.sem_pensar else {}
 
-def perguntar(prompt, modelo, host, esquema, sem_pensar, maximo_tokens=2000):
-    """Resposta crua do modelo, tokens gerados e se a resposta chegou ao limite de tamanho."""
-    corpo = {"model": modelo, "prompt": prompt, "stream": False, "format": esquema, "keep_alive": "30m",
-             "options": {"temperature": 0, "seed": piloto.SEMENTE, "num_ctx": 8192, "num_predict": maximo_tokens}}
-    if sem_pensar:
-        corpo["think"] = False
-    for tentativa in range(piloto.TENTATIVAS):
-        try:
-            resposta = piloto.chamar(f"{host}/api/generate", corpo)
-            break
-        except urllib.error.HTTPError:
-            raise
-        except (urllib.error.URLError, ConnectionError):  # o Ollama pode reiniciar: espera e tenta de novo
-            if tentativa == piloto.TENTATIVAS - 1:
-                raise
-            time.sleep(30)
-    return resposta.get("response") or "", resposta.get("eval_count"), resposta.get("done_reason") == "length"
+    def carregar(self):
+        piloto.carregar_modelo(self.nome, self.host, **self.opcoes)
 
+    def perguntar(self, prompt, esquema, maximo_tokens=2000):
+        """Resposta crua, tokens gerados e se a resposta chegou ao limite de tamanho."""
+        resposta = piloto.insistir(f"{self.host}/api/generate", {
+            "model": self.nome, "prompt": prompt, "stream": False, "format": esquema, "keep_alive": "30m",
+            "options": {"temperature": 0, "seed": piloto.SEMENTE, "num_ctx": 8192, "num_predict": maximo_tokens},
+            **self.opcoes})
+        return resposta.get("response") or "", resposta.get("eval_count"), resposta.get("done_reason") == "length"
 
-def extrair(prompt, modelo, host, sem_pensar):
-    """Relações sem repetições, a resposta crua, se ela veio cortada e os tokens (como piloto.extrair)."""
-    crua, tokens, cortada = perguntar(prompt, modelo, host, ESQUEMA, sem_pensar)
-    try:
-        relacoes = json.loads(crua).get("relacoes", [])
-    except json.JSONDecodeError:  # resposta cortada: aproveita as relações que chegaram completas
-        padrao = r'\{\s*"origem"\s*:\s*"([^"]*)"\s*,\s*"relacao"\s*:\s*"([^"]*)"\s*,\s*"destino"\s*:\s*"([^"]*)"\s*\}'
-        relacoes, cortada = [dict(zip(("origem", "relacao", "destino"), m)) for m in re.findall(padrao, crua)], True
-    limpas, vistas = [], set()
-    for r in relacoes:
-        r = {k: str(r.get(k, "")).strip() for k in ("origem", "relacao", "destino")}
-        chave = (piloto.normalizar(r["origem"]), r["relacao"], piloto.normalizar(r["destino"]))
-        if chave[0] and chave[2] and r["relacao"] in TIPOS and chave not in vistas:
-            vistas.add(chave)
-            limpas.append(r)
-    return limpas, crua, cortada, tokens
+    def extrair(self, prompt):
+        """Como piloto.extrair, só com os 5 tipos da bancada."""
+        crua, tokens, no_limite = self.perguntar(prompt, ESQUEMA)
+        relacoes, cortada = piloto.ler_relacoes(crua)
+        return ([r for r in piloto.limpar_relacoes(relacoes) if r["relacao"] in TIPOS], crua, cortada or no_limite,
+                tokens)
 
 
 def registros(chave):
-    """O último registro de cada nota já feita na forma (uma linha cortada é ignorada)."""
-    saida = {}
-    if os.path.exists(arquivo_da_forma(chave)):
-        with open(arquivo_da_forma(chave), encoding="utf-8") as f:
-            for linha in f:
-                try:
-                    r = json.loads(linha)
-                except json.JSONDecodeError:
-                    continue
-                saida[r["nota"]] = r
-    return saida
+    """O último registro de cada nota já feita na forma."""
+    return {r["nota"]: r for r in ler_jsonl(arquivo_da_forma(chave))}
 
 
-def conferir_relacoes(n, relacoes, modelo, host, sem_pensar):
-    """A segunda leitura: as relações que o modelo confirma, as que ele rejeita e as respostas cruas."""
+def ler_conferencia(crua):
+    """{número da relação: certa ou não} da resposta da segunda leitura; nada, se ela não é um JSON inteiro."""
+    try:
+        return {x.get("numero"): x.get("certa") for x in json.loads(crua).get("respostas", [])}
+    except json.JSONDecodeError:
+        return {}
+
+
+def conferir_relacoes(n, relacoes, modelo):
+    """A segunda leitura: as relações que o modelo confirma, as que ele rejeita e as respostas cruas. Sem resposta, a
+    relação fica."""
     ficam, saem, cruas = [], [], []
     for i in range(0, len(relacoes), RELACOES_POR_CONFERENCIA):
-        lote = relacoes[i:i + RELACOES_POR_CONFERENCIA]
-        lista = "\n".join(f"{k}. {r['origem']} -> {r['relacao']} -> {r['destino']}" for k, r in enumerate(lote, 1))
-        crua, _, _ = perguntar(PROMPT_CONFERIR.format(tipos=texto_dos_tipos(), texto=n["nota"]["texto"],
-                                                      relacoes=lista), modelo, host, ESQUEMA_CONFERIR, sem_pensar,
-                               maximo_tokens=1500)
+        lote = list(enumerate(relacoes[i:i + RELACOES_POR_CONFERENCIA], 1))
+        lista = "\n".join(f"{k}. {r['origem']} -> {r['relacao']} -> {r['destino']}" for k, r in lote)
+        prompt = PROMPT_CONFERIR.format(tipos=texto_dos_tipos(), texto=n["nota"]["texto"], relacoes=lista)
+        crua, _, _ = modelo.perguntar(prompt, ESQUEMA_CONFERIR, maximo_tokens=1500)
         cruas.append(crua)
-        try:
-            certas = {x.get("numero"): x.get("certa") for x in json.loads(crua).get("respostas", [])}
-        except json.JSONDecodeError:
-            certas = {}
-        for k, r in enumerate(lote, 1):
-            (saem if certas.get(k) is False else ficam).append(r)  # sem resposta, a relação fica
+        certas = ler_conferencia(crua)
+        for k, r in lote:
+            (saem if certas.get(k) is False else ficam).append(r)
     return ficam, saem, cruas
 
 
-def carregar_o_modelo(modelo, host, sem_pensar):
-    """Carrega o modelo antes de medir o tempo da primeira nota."""
-    piloto.chamar(f"{host}/api/generate", {"model": modelo, "prompt": "ok", "stream": False, "keep_alive": "30m",
-                                           **({"think": False} if sem_pensar else {}),
-                                           "options": {"num_ctx": 8192, "num_predict": 1}})
+def ligar_nota(n, modelo, com_exemplos):
+    """Os campos do registro de uma nota: pedidos, relações, respostas cruas, se alguma veio cortada e os tokens."""
+    so_literais = all(c["categoria"] in ligacoes.LITERAIS for c in n["lista"])
+    prompts = [] if so_literais else pedidos(n, com_exemplos)
+    return {"pedidos": len(prompts), **grafo.juntar_respostas([modelo.extrair(prompt) for prompt in prompts])}
 
 
-def ligar_nota(n, modelo, host, sem_pensar, com_exemplos):
-    """Os campos do registro de uma nota: relações sem repetição, respostas cruas, se alguma veio cortada e os tokens."""
-    if not any(c["categoria"] not in ligacoes.LITERAIS for c in n["lista"]):
-        return {"pedidos": 0, "relacoes": [], "respostas": [], "cortada": False, "tokens": 0}
-    prompts, extraidas, vistas, cruas, cortada, tokens = pedidos(n, com_exemplos), [], set(), [], False, 0
-    for prompt in prompts:
-        novas, crua, cortada_aqui, tokens_aqui = extrair(prompt, modelo, host, sem_pensar)
-        cruas.append(crua)
-        cortada, tokens = cortada or cortada_aqui, tokens + (tokens_aqui or 0)
-        for r in novas:
-            k = (piloto.normalizar(r["origem"]), r["relacao"], piloto.normalizar(r["destino"]))
-            if k not in vistas:
-                vistas.add(k)
-                extraidas.append(r)
-    return {"pedidos": len(prompts), "relacoes": extraidas, "respostas": cruas, "cortada": cortada, "tokens": tokens}
+def fazer_nota(n, chave, base, modelo):
+    """O registro de uma nota numa forma. base: os registros da forma que a segunda leitura confere."""
+    comeco, registro = time.time(), {"nota": n["arquivo"], "forma": chave, "modelo": modelo.nome}
+    try:
+        if base is None:
+            registro.update(ligar_nota(n, modelo, FORMAS[chave][1]))
+        else:
+            registro["base"] = chave[2:]
+            ficam, saem, cruas = conferir_relacoes(n, base[n["arquivo"]]["relacoes"], modelo)
+            registro.update(relacoes=ficam, rejeitadas=saem, respostas=cruas)
+    except (OSError, ValueError) as erro:  # sem conexão, erro do servidor ou resposta que não é JSON
+        registro.update(relacoes=[], erro=repr(erro))
+    registro["segundos"] = round(time.time() - comeco, 1)
+    return registro
+
+
+def sem_erro(registros_da_forma):
+    return {a for a, r in registros_da_forma.items() if not r.get("erro")}
 
 
 def rodar(chave, host):
-    try:
-        versao = piloto.chamar(f"{host}/api/version", timeout=10).get("version")
-    except (OSError, ValueError) as erro:
-        sys.exit(f"Não foi possível falar com o Ollama em {host} ({erro}). Ele está rodando?")
-    modelo = modelo_da_forma(chave)
-    sem_pensar = pensa(modelo, host)
-    notas, feitas = notas_de_teste(), {a for a, r in registros(chave).items() if not r.get("erro")}
+    versao, modelo, notas = piloto.versao_do_ollama(host), Modelo(modelo_da_forma(chave), host), notas_de_teste()
     base = registros(chave[2:]) if chave.startswith("5-") else None
-    if base is not None and len([a for a, r in base.items() if not r.get("erro")]) < len(notas):
+    if base is not None and len(sem_erro(base)) < len(notas):
         sys.exit(f"A forma {chave[2:]} ainda não terminou: rode antes a forma {chave[2:]}.")
+    feitas = sem_erro(registros(chave))
     pendentes = [n for n in notas if n["arquivo"] not in feitas]
-    print(f"Ollama {versao}; forma {chave}: {nome_da_forma(chave)}{' (sem pensar)' if sem_pensar else ''};"
+    print(f"Ollama {versao}; forma {chave}: {nome_da_forma(chave)}{' (sem pensar)' if modelo.sem_pensar else ''};"
           f" {len(pendentes)} de {len(notas)} notas para fazer")
     if not pendentes:
         return
-    carregar_o_modelo(modelo, host, sem_pensar)
+    modelo.carregar()
     os.makedirs(PASTA, exist_ok=True)
     for numero, n in enumerate(pendentes, 1):
-        comeco, registro = time.time(), {"nota": n["arquivo"], "forma": chave, "modelo": modelo}
-        try:
-            if base is not None:
-                registro["base"] = chave[2:]
-                ficam, saem, cruas = conferir_relacoes(n, base[n["arquivo"]]["relacoes"], modelo, host, sem_pensar)
-                registro.update(relacoes=ficam, rejeitadas=saem, respostas=cruas)
-            else:
-                registro.update(ligar_nota(n, modelo, host, sem_pensar, FORMAS[chave][1]))
-        except (OSError, ValueError) as erro:  # sem conexão, erro do servidor ou resposta que não é JSON
-            registro.update(relacoes=[], erro=repr(erro))
-        registro["segundos"] = round(time.time() - comeco, 1)
+        registro = fazer_nota(n, chave, base, modelo)
         with open(arquivo_da_forma(chave), "a", encoding="utf-8") as f:
             f.write(json.dumps(registro, ensure_ascii=False) + "\n")
         print(f"   [{numero}/{len(pendentes)}] {n['arquivo']}: {len(registro['relacoes'])} relações"
@@ -375,91 +331,97 @@ def contagens_entre_conceitos(n, relacoes):
             "negacoes_achadas": a["negacoes_achadas_parcial"], "negacoes": a["negacoes_anotadas"]}
 
 
+def comparar(de_a, de_b, sorteios, parte, todo):
+    """A diferença de uma medida entre duas formas nas mesmas notas, com o intervalo de 95% dos sorteios.
+    de_a e de_b: as contagens de cada nota."""
+    def medida(contagens, indices):
+        return piloto.fracao(sum(contagens[i][parte] for i in indices), sum(contagens[i][todo] for i in indices))
+
+    pares = [(medida(de_a, s), medida(de_b, s)) for s in sorteios]
+    diferencas = sorted(a - b for a, b in pares if a is not None and b is not None)
+    todas = range(len(de_a))
+    return {"diferenca": medida(de_a, todas) - medida(de_b, todas),
+            "de": diferencas[round(0.025 * (len(diferencas) - 1))],
+            "ate": diferencas[round(0.975 * (len(diferencas) - 1))]}
+
+
 def comparacoes(notas, relacoes):
-    """As diferenças entre pares de formas nas mesmas notas, com o intervalo de 95% de um bootstrap pareado: as
-    notas sorteadas com reposição, as mesmas para as duas formas. relacoes: {forma: {nota: relações}}."""
+    """As diferenças entre pares de formas, por um bootstrap pareado: as notas sorteadas com reposição, as mesmas para
+    as duas formas. relacoes: {forma: {nota: relações}}."""
     contagens = {k: [contagens_entre_conceitos(n, relacoes[k][n["arquivo"]]) for n in notas] for k in relacoes}
     rng = random.Random(piloto.SEMENTE)
     sorteios = [[rng.randrange(len(notas)) for _ in notas] for _ in range(REAMOSTRAS)]
-
-    def medida(k, indices, parte, todo):
-        return piloto.fracao(sum(contagens[k][i][parte] for i in indices), sum(contagens[k][i][todo] for i in indices))
-
-    saida = {}
-    for a, b in COMPARACOES:
-        if a in contagens and b in contagens:
-            saida[f"{a} - {b}"] = {}
-            for nome, (parte, todo) in MEDIDAS_COMPARADAS.items():
-                diferencas = sorted(medida(a, s, parte, todo) - medida(b, s, parte, todo) for s in sorteios
-                                    if sum(contagens[a][i][todo] for i in s) and sum(contagens[b][i][todo] for i in s))
-                todas = range(len(notas))
-                saida[f"{a} - {b}"][nome] = {
-                    "diferenca": medida(a, todas, parte, todo) - medida(b, todas, parte, todo),
-                    "de": diferencas[round(0.025 * (len(diferencas) - 1))],
-                    "ate": diferencas[round(0.975 * (len(diferencas) - 1))]}
-    return saida
+    return {f"{a} - {b}": {nome: comparar(contagens[a], contagens[b], sorteios, parte, todo)
+                           for nome, (parte, todo) in MEDIDAS_COMPARADAS.items()}
+            for a, b in COMPARACOES if a in contagens and b in contagens}
 
 
-def medir():
-    notas = notas_de_teste()
-    with open(ligacoes.SAIDA_JSON, encoding="utf-8") as f:
-        teste_5e = json.load(f)
-    referencias = teste_5e["medidas"]
-    registros_5d = grafo.registros_de_relacoes()
-    completas = {"5d": {n["arquivo"]: ligacoes.do_qwen(n, registros_5d[n["arquivo"]]) for n in notas},
-                 "5e": teste_5e["relacoes"]["modelo treinado"]}
-    medidas, situacao = {}, {}
+def medir_formas(notas):
+    """A situação e as medidas de cada forma nas notas já feitas, e as relações das formas que têm todas as notas."""
+    situacao, medidas, completas = {}, {}, {}
     for chave in chaves_feitas():
         regs = registros(chave)
-        prontas = [n for n in notas if n["arquivo"] in regs and not regs[n["arquivo"]].get("erro")]
+        prontas = [n for n in notas if n["arquivo"] in sem_erro(regs)]
         if not prontas:
             continue
         relacoes = {n["arquivo"]: ligacoes.do_qwen(n, regs[n["arquivo"]]) for n in prontas}
         medidas[chave] = ligacoes.medir(prontas, relacoes)
         if len(prontas) == len(notas):
             completas[chave] = relacoes
-        segundos = [regs[n["arquivo"]]["segundos"] for n in prontas]
         situacao[chave] = {"nome": nome_da_forma(chave), "notas": len(prontas),
-                           "com_erro": sum(1 for r in regs.values() if r.get("erro")),
-                           "segundos_por_nota": sum(segundos) / len(segundos),
-                           "respostas_cortadas": sum(1 for n in prontas if regs[n["arquivo"]].get("cortada"))}
-    trata = medir_trata()
-    diferencas = comparacoes(notas, completas)
-    grafo.salvar({"notas_de_teste": len(notas), "formas": situacao, "medidas": medidas,
-                  "referencias_do_5e": referencias, "comparacoes": diferencas, "trata_conferido_a_mao": trata},
-                 SAIDA_JSON)
+                           "com_erro": len(regs) - len(sem_erro(regs)),
+                           "segundos_por_nota": sum(regs[n["arquivo"]]["segundos"] for n in prontas) / len(prontas),
+                           "respostas_cortadas": sum(bool(regs[n["arquivo"]].get("cortada")) for n in prontas)}
+    return situacao, medidas, completas
 
-    pct = piloto.pct
-    linhas = [(f"5e: {nome}", m, None) for nome, m in referencias.items() if nome != "modelo, conceitos anotados"]
-    linhas += [(f"{k}: {situacao[k]['nome']}" + ("" if situacao[k]["notas"] == len(notas)
-                                                  else f" ({situacao[k]['notas']} notas)"), medidas[k], situacao[k])
-               for k in medidas]
-    for nome in ("entre conceitos", "todas"):
-        titulo = "só entre conceitos (sem valor, dose e tempo)" if nome == "entre conceitos" else "todas as ligações"
-        print(f"\n== {len(notas)} notas de teste, {titulo}")
-        print(f"   {'forma':56s}{'ligações/nota':>14s}{'anotadas achadas':>18s}{'(exata)':>9s}"
-              f"{'batem c/ anotações':>20s}{'negações':>10s}{'trata/nota':>12s}{'s/nota':>8s}")
-        for rotulo, m, s in linhas:
-            r = m[nome]
-            print(f"   {rotulo:56s}{r['relacoes_por_nota']:14.1f}{pct(r['relacoes_anotadas_achadas_parcial']):>18s}"
-                  f"{pct(r['relacoes_anotadas_achadas_exata']):>9s}"
-                  f"{pct(None if r['relacoes_novas'] is None else 1 - r['relacoes_novas']):>20s}"
-                  f"{pct(r['negacoes_achadas_parcial']):>10s}{m['trata_por_nota']:12.1f}"
-                  + (f"{s['segundos_por_nota']:8.0f}" if s else ""))
+
+def imprimir_formas(dados):
+    """As medidas das formas do 5e e da bancada, só entre conceitos e com todas as ligações."""
+    total, situacao = dados["notas_de_teste"], dados["formas"]
+    linhas = [(f"5e: {nome}", m, "") for nome, m in dados["referencias_do_5e"].items()
+              if nome != "modelo, conceitos anotados"]
+    for k, m in dados["medidas"].items():
+        s = situacao[k]
+        parcial = "" if s["notas"] == total else f" ({s['notas']} notas)"
+        linhas.append((f"{k}: {s['nome']}{parcial}", m, f"{s['segundos_por_nota']:8.0f}"))
+    for recorte, titulo in (("entre conceitos", "só entre conceitos (sem valor, dose e tempo)"),
+                            ("todas", "todas as ligações")):
+        print(f"\n== {total} notas de teste, {titulo}")
+        print(f"   {'forma':56s}{ligacoes.CABECALHO_DAS_MEDIDAS}{'s/nota':>8s}")
+        for rotulo, m, segundos in linhas:
+            print(f"   {rotulo:56s}{ligacoes.colunas_das_medidas(m, recorte)}{segundos}")
     for k, s in situacao.items():
         if s["com_erro"] or s["respostas_cortadas"]:
             print(f"   {k}: {s['com_erro']} notas com erro, {s['respostas_cortadas']} com resposta cortada")
-    print(f"\n== Diferenças nas mesmas {len(notas)} notas, só entre conceitos, em pontos, com o intervalo de 95%"
+
+
+def imprimir_comparacoes(diferencas, n_notas):
+    print(f"\n== Diferenças nas mesmas {n_notas} notas, só entre conceitos, em pontos, com o intervalo de 95%"
           f" ({REAMOSTRAS} sorteios das notas; 5d é o qwen do 5d e 5e, o modelo treinado do 5e)")
     print(f"   {'comparação':14s}" + "".join(f"{nome:>28s}" for nome in MEDIDAS_COMPARADAS))
     for par, d in diferencas.items():
         print(f"   {par:14s}" + "".join(f"{100 * m['diferenca']:+.1f} ({100 * m['de']:+.1f} a {100 * m['ate']:+.1f})"
                                        .rjust(28) for m in d.values()))
+
+
+def medir():
+    notas, do_5e, do_5d = notas_de_teste(), ler_json(ligacoes.SAIDA_JSON), grafo.registros_de_relacoes()
+    situacao, medidas, completas = medir_formas(notas)
+    completas["5d"] = {n["arquivo"]: ligacoes.do_qwen(n, do_5d[n["arquivo"]]) for n in notas}
+    completas["5e"] = do_5e["relacoes"]["modelo treinado"]
+    trata = medir_trata()
+    dados = {"notas_de_teste": len(notas), "formas": situacao, "medidas": medidas,
+             "referencias_do_5e": do_5e["medidas"], "comparacoes": comparacoes(notas, completas),
+             "trata_conferido_a_mao": trata}
+    grafo.salvar(dados, SAIDA_JSON)
+
+    imprimir_formas(dados)
+    imprimir_comparacoes(dados["comparacoes"], len(notas))
     if trata:
         print("\n   \"trata\" conferidos à mão (certas / respondidas):")
         for k, t in trata.items():
-            print(f"   {k:14s}{t['certas']:4d} / {t['respondidas']:<4d}{pct(t['fracao']):>8s}")
-    print(f"\nMedidas em {os.path.relpath(SAIDA_JSON, RAIZ)}")
+            print(f"   {k:14s}{t['certas']:4d} / {t['respondidas']:<4d}{piloto.pct(t['fracao']):>8s}")
+    print(f"\nMedidas em {relativo(SAIDA_JSON)}")
 
 
 def chave_do_trata(nota, r):
@@ -467,62 +429,68 @@ def chave_do_trata(nota, r):
     return nota, piloto.normalizar(r["origem"]), piloto.normalizar(r["destino"])
 
 
-def amostra():
-    """A planilha com até TRATA_POR_FORMA relações "trata" de cada forma, misturadas, para conferir à mão com as letras
-    de 05d_conferir_relacoes.py."""
-    if os.path.exists(PLANILHA_TRATA):
-        sys.exit(f"{os.path.relpath(PLANILHA_TRATA, RAIZ)} já existe e pode ter respostas.")
-    notas = {n["arquivo"]: n for n in notas_de_teste()}
-    rng, linhas, por_chave = random.Random(piloto.SEMENTE), [], {}
-    fontes = {"5d": {a: r for a, r in grafo.registros_de_relacoes().items() if a in notas}}
-    fontes.update({k: registros(k) for k in chaves_feitas() if not k.startswith("5-")})
+def so_trata(registro):
+    return [r for r in registro["relacoes"] if r["relacao"] == "trata"]
+
+
+def sortear_tratas(fontes):
+    """Até TRATA_POR_FORMA relações "trata" de cada forma, misturadas e sem repetir; cada uma diz de que formas veio.
+    fontes: {forma: {nota: registro}}."""
+    rng, sorteadas = random.Random(piloto.SEMENTE), {}
     for forma, regs in fontes.items():
-        tratas = [(a, r) for a, reg in sorted(regs.items()) if not reg.get("erro")
-                  for r in reg["relacoes"] if r["relacao"] == "trata"]
+        tratas = [(a, r) for a, reg in sorted(regs.items()) if not reg.get("erro") for r in so_trata(reg)]
         for a, r in rng.sample(tratas, min(TRATA_POR_FORMA, len(tratas))):
-            if chave_do_trata(a, r) not in por_chave:
-                por_chave[chave_do_trata(a, r)] = {"nota": a, **r, "formas": []}
-                linhas.append(por_chave[chave_do_trata(a, r)])
-            if forma not in por_chave[chave_do_trata(a, r)]["formas"]:
-                por_chave[chave_do_trata(a, r)]["formas"].append(forma)
-    rng.shuffle(linhas)  # mistura as formas, para quem confere não saber de onde veio cada relação
-    with open(PLANILHA_TRATA, "w", encoding="utf-8-sig", newline="") as f:
-        escritor = csv.writer(f, delimiter=";")
-        escritor.writerow(conferir_5d.COLUNAS)
-        for numero, x in enumerate(linhas, 1):
-            texto = ner.texto_cru(notas[x["nota"]]["caminho"])
-            escritor.writerow([numero, x["nota"], conferir_5d.celula(f"{x['origem']} → trata → {x['destino']}"),
-                               conferir_5d.celula(conferir_5d.trecho(texto, x["origem"], x["destino"])), "", ""])
+            linha = sorteadas.setdefault(chave_do_trata(a, r), {"nota": a, **r, "formas": []})
+            if forma not in linha["formas"]:
+                linha["formas"].append(forma)
+    linhas = list(sorteadas.values())
+    rng.shuffle(linhas)  # quem confere não deve saber de onde veio cada relação
+    return linhas
+
+
+def amostra():
+    """A planilha de relações "trata" para conferir à mão, com as letras de 05d_conferir_relacoes.py."""
+    if os.path.exists(PLANILHA_TRATA):
+        sys.exit(f"{relativo(PLANILHA_TRATA)} já existe e pode ter respostas.")
+    de_teste = {n["arquivo"] for n in notas_de_teste()}
+    fontes = {"5d": {a: r for a, r in grafo.registros_de_relacoes().items() if a in de_teste},
+              **{k: registros(k) for k in chaves_feitas() if not k.startswith("5-")}}
+    linhas = sortear_tratas(fontes)
+    conferencia.gravar_planilha(linhas, PLANILHA_TRATA)
     grafo.salvar({"linhas": [{"numero": numero, **x} for numero, x in enumerate(linhas, 1)]}, AMOSTRA_TRATA)
     por_forma = collections.Counter(forma for x in linhas for forma in x["formas"])
-    print(f"Planilha: {os.path.relpath(PLANILHA_TRATA, RAIZ)} ({len(linhas)} linhas;"
+    print(f"Planilha: {relativo(PLANILHA_TRATA)} ({len(linhas)} linhas;"
           f" {', '.join(f'{k}: {por_forma[k]}' for k in fontes)};"
-          f" {sum(1 for x in linhas if len(x['formas']) > 1)} linhas sorteadas em mais de uma forma)")
+          f" {sum(len(x['formas']) > 1 for x in linhas)} linhas sorteadas em mais de uma forma)")
 
 
-def medir_trata():
-    """Quantas relações "trata" de cada forma foram marcadas como certas na planilha. Numa forma com segunda leitura,
-    contam as da forma de base que ela manteve."""
-    if not (os.path.exists(PLANILHA_TRATA) and os.path.exists(AMOSTRA_TRATA)):
-        return None
-    with open(AMOSTRA_TRATA, encoding="utf-8") as f:
-        linhas = {x["numero"]: x for x in json.load(f)["linhas"]}
-    respostas, _ = conferir_5d.ler_respostas(PLANILHA_TRATA)
-    segundas = {k: registros(k) for k in chaves_feitas() if k.startswith("5-")}
+def contar_respostas(linhas, respostas, segundas):
+    """{forma: quantas relações "trata" receberam cada letra}. Numa forma com segunda leitura, contam as da forma de
+    base que ela manteve; as outras vão para "<forma>, tiradas"."""
     contagem = collections.defaultdict(collections.Counter)
     for numero, resposta in respostas.items():
         x = linhas[numero]
         for forma in x["formas"]:
             contagem[forma][resposta] += 1
-            reg = segundas.get(f"5-{forma}", {}).get(x["nota"])
-            if reg and not reg.get("erro"):
-                ficou = chave_do_trata(x["nota"], x) in {chave_do_trata(x["nota"], r) for r in reg["relacoes"]
-                                                         if r["relacao"] == "trata"}
+            segunda = segundas.get(f"5-{forma}", {}).get(x["nota"])
+            if segunda and not segunda.get("erro"):
+                ficou = chave_do_trata(x["nota"], x) in {chave_do_trata(x["nota"], r) for r in so_trata(segunda)}
                 contagem[f"5-{forma}" + ("" if ficou else ", tiradas")][resposta] += 1
-    ordem = [k for c in ("5d", *chaves_feitas()) for k in (c, f"{c}, tiradas")]
-    return {k: {"certas": contagem[k]["s"], "respondidas": sum(contagem[k].values()),
-                "fracao": piloto.fracao(contagem[k]["s"], sum(contagem[k].values()))}
-            for k in ordem if k in contagem} or None
+    return contagem
+
+
+def medir_trata():
+    """Quantas relações "trata" de cada forma foram marcadas como certas na planilha."""
+    if not (os.path.exists(PLANILHA_TRATA) and os.path.exists(AMOSTRA_TRATA)):
+        return None
+    linhas = {x["numero"]: x for x in ler_json(AMOSTRA_TRATA)["linhas"]}
+    respostas, _ = conferencia.ler_respostas(PLANILHA_TRATA)
+    contagem = contar_respostas(linhas, respostas, {k: registros(k) for k in chaves_feitas() if k.startswith("5-")})
+    medidas = {}
+    for forma in (k for c in ("5d", *chaves_feitas()) for k in (c, f"{c}, tiradas") if k in contagem):
+        certas, respondidas = contagem[forma]["s"], sum(contagem[forma].values())
+        medidas[forma] = {"certas": certas, "respondidas": respondidas, "fracao": piloto.fracao(certas, respondidas)}
+    return medidas or None
 
 
 def main():

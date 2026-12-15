@@ -1,10 +1,10 @@
 """
 Experimento 8: os modelos de vetores julgam as ligações propostas para um prontuário novo.
 
-Validação cruzada nas 5 partes do experimento 5d: o grafo inicial são as anotações de quatro partes, e as ligações propostas
-são as do grafo completo do 5g para as notas da quinta. Cada ligação já está no grafo, é avaliável (dois conceitos
-conhecidos, ainda não ligados) ou tem um conceito novo. A nota de uma ligação avaliável é o percentil do destino entre os
-conceitos que o modelo ordena para a origem, no melhor dos dois sentidos.
+Validação cruzada nas 5 partes do experimento 5d: o grafo inicial são as anotações de quatro partes, e as ligações
+propostas são as do grafo completo do 5g para as notas da quinta. Cada ligação já está no grafo, é avaliável (dois
+conceitos conhecidos, ainda não ligados) ou tem um conceito novo. A nota de uma ligação avaliável é o percentil do
+destino entre os conceitos que o modelo ordena para a origem, no melhor dos dois sentidos.
 
 Saídas:
     results/experimento8/
@@ -21,21 +21,18 @@ import argparse
 import collections
 import functools
 import glob
-import importlib.util
 import itertools
-import json
-import logging
 import os
-import sys
+import statistics
 import time
-import warnings
 
 import numpy as np
 import pykeen
 import torch
 from scipy.stats import rankdata
 
-RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from comum import RAIZ, carregar, ler_json, preparar_terminal, relativo, salvar_json
+
 PASTA = os.path.join(RAIZ, "results", "experimento8")
 SAIDA_JSON = os.path.join(RAIZ, "results", "experimento8_resultados.json")
 SAIDA_COMPARACAO = os.path.join(RAIZ, "results", "experimento8_comparacao_das_bases.json")
@@ -54,16 +51,8 @@ CORTES = (0.25, 0.5, 0.75)
 SUGESTOES_POR_NOTA = 5
 REAMOSTRAS = 2000
 
-
-def carregar(nome, arquivo):
-    spec = importlib.util.spec_from_file_location(nome, os.path.join(RAIZ, "experimentos", arquivo))
-    modulo = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(modulo)
-    return modulo
-
-
 # Notas, triplas e treino: os do experimento 7; comparação de textos e gabarito: os dos experimentos 5
-sugestao = carregar("sugestao", "07_sugestao_de_diagnosticos.py")
+sugestao = carregar("07_sugestao_de_diagnosticos.py")
 retreino, g5, casa, texto_da = sugestao.retreino, sugestao.g5, sugestao.casa, sugestao.texto_da
 piloto, grafo, ligacoes = g5.piloto, g5.grafo, g5.ligacoes
 
@@ -92,42 +81,64 @@ def tipo_no_grafo(relacao, base):
     return BASES[base]["negacao"] if relacao == "nega" else BASES[base]["associacao"]
 
 
+class GrafoInicial:
+    """O grafo em que os prontuários novos entram, visto pelos textos dos conceitos."""
+
+    def __init__(self, triplas):
+        self.triplas = triplas
+        self.vizinhos = collections.defaultdict(set)
+        for o, _, d in triplas:
+            a, b = texto_da(o), texto_da(d)
+            self.vizinhos[a].add(b)
+            self.vizinhos[b].add(a)
+
+    def grupo(self, a, b):
+        """Se a ligação entre a e b já está no grafo, é avaliável ou tem um conceito novo."""
+        if a not in self.vizinhos or b not in self.vizinhos:
+            return "conceito novo"
+        return "ja no grafo" if b in self.vizinhos[a] else "avaliavel"
+
+
+def classificar_propostas(propostas, gabarito, inicial, base):
+    """O grupo de cada ligação proposta e o que ela acerta no gabarito; e, à parte, os textos dela."""
+    links, textos = [], []
+    for o_chave, relacao, d_chave in sorted(propostas):
+        o, d = texto_da(o_chave), texto_da(d_chave)
+        achados = combina(o, d, gabarito)
+        links.append({"grupo": inicial.grupo(o, d), "certa": bool(achados), "achados": achados})
+        textos.append((o, d, tipo_no_grafo(relacao, base)))
+    return links, textos
+
+
+def candidatos_a_complemento(lista, textos, gabarito, inicial, base):
+    """Os pares de conceitos da nota que o grafo conhece, mas não liga, e que a LLM não propôs: o que cada um acerta no
+    gabarito e, à parte, os textos dele."""
+    conceitos = {piloto.normalizar(c["texto"]): c["categoria"] for c in lista
+                 if c["categoria"] not in ligacoes.LITERAIS and piloto.normalizar(c["texto"])}
+    propostos = [(o, d) for o, d, _ in textos]
+    candidatos, pares = [], []
+    for a, b in itertools.combinations(sorted(conceitos), 2):
+        if inicial.grupo(a, b) == "avaliavel" and not combina(a, b, propostos):
+            tipo = "negacao" if "negacao" in (conceitos[a], conceitos[b]) else "associacao"
+            candidatos.append({"achados": combina(a, b, gabarito)})
+            pares.append((a, b, BASES[base][tipo]))
+    return candidatos, pares
+
+
 def preparar_parte(k, notas, por_nota, propostas, fora, base):
     """O grafo inicial da parte k e, para cada nota nova, as ligações propostas e os pares candidatos a complemento.
     Em "conteudo" ficam os textos, que só servem para calcular as notas e não são gravados."""
-    triplas = set().union(*(t for a, t in por_nota.items() if notas[a]["parte"] != k))
-    ligados, vizinhos = set(), collections.defaultdict(set)
-    for o, _, d in triplas:
-        a, b = texto_da(o), texto_da(d)
-        ligados |= {(a, b), (b, a)}
-        vizinhos[a].add(b)
-        vizinhos[b].add(a)
-
+    inicial = GrafoInicial(set().union(*(t for a, t in por_nota.items() if notas[a]["parte"] != k)))
     numeros, conteudo = {}, {}
     for arquivo, n in notas.items():
         if n["parte"] != k or arquivo in fora:
             continue
         gabarito = pares_anotados(n["caminho"])
-        links, textos = [], []
-        for o_chave, relacao, d_chave in sorted(propostas[arquivo]):
-            o, d = texto_da(o_chave), texto_da(d_chave)
-            grupo = ("ja no grafo" if (o, d) in ligados else
-                     "avaliavel" if o in vizinhos and d in vizinhos else "conceito novo")
-            achados = combina(o, d, gabarito)
-            links.append({"grupo": grupo, "certa": bool(achados), "achados": achados})
-            textos.append((o, d, tipo_no_grafo(relacao, base)))
-
-        conceitos = {piloto.normalizar(c["texto"]): c["categoria"] for c in n["lista"]
-                     if c["categoria"] not in ligacoes.LITERAIS and piloto.normalizar(c["texto"])}
-        candidatos, pares = [], []
-        for a, b in itertools.combinations(sorted(conceitos), 2):
-            if a in vizinhos and b in vizinhos and (a, b) not in ligados and not any(
-                    (casa(a, o) and casa(b, d)) or (casa(a, d) and casa(b, o)) for o, d, _ in textos):
-                candidatos.append({"achados": combina(a, b, gabarito)})
-                pares.append((a, b, BASES[base]["negacao" if "negacao" in (conceitos[a], conceitos[b]) else "associacao"]))
+        links, textos = classificar_propostas(propostas[arquivo], gabarito, inicial, base)
+        candidatos, pares = candidatos_a_complemento(n["lista"], textos, gabarito, inicial, base)
         numeros[arquivo] = {"gabarito": len(gabarito), "links": links, "candidatos": candidatos}
         conteudo[arquivo] = {"links": textos, "candidatos": pares}
-    return triplas, vizinhos, numeros, conteudo
+    return inicial, numeros, conteudo
 
 
 # As notas de cada técnica
@@ -150,15 +161,15 @@ def nota_de_par(ids_de, percentis):
     return nota
 
 
-def nota_kge(modelo, fabrica):
+def nota_kge(modelo, entidades, relacoes):
+    """entidades e relacoes: {nome: índice no modelo}."""
     modelo.eval()
-    relacoes = fabrica.relation_to_id
 
     @functools.lru_cache(maxsize=None)
     def percentis(e, relacao):
         with torch.no_grad():
             return percentil(modelo.score_t(torch.tensor([[e, relacoes[relacao]]]))[0].numpy())
-    return nota_de_par(por_texto(fabrica.entity_to_id), percentis)
+    return nota_de_par(por_texto(entidades), percentis)
 
 
 def nota_node2vec(indice, vetores):
@@ -187,49 +198,52 @@ def caminho(pasta, nome, k):
     return os.path.join(pasta, f"{nome.replace(' ', '_')}_parte{k}.json")
 
 
+def treinar_tecnica(tecnica, triplas, k, origem, modelos, rapido):
+    """Treina no grafo inicial da parte k e guarda o modelo na pasta `modelos`. Devolve a função que dá a nota de um par
+    de conceitos e as informações do treino. origem: o grafo cuja configuração é usada."""
+    destino = os.path.join(modelos, f"{tecnica}_parte{k}")
+    if tecnica == "Node2Vec":
+        indice, vetores = sugestao.treinar_node2vec(triplas, k, 1 if rapido else sugestao.N2V_EPOCAS)
+        np.savez_compressed(f"{destino}.npz", ids=np.array(list(indice)), vetores=vetores)
+        return nota_node2vec(indice, vetores), {}
+    epocas, tentativas = (20, 1) if rapido else (retreino.MAX_EPOCAS, 3)
+    modelo, fabrica, info = sugestao.treinar_kge(triplas, origem, tecnica, k, epocas, tentativas)
+    torch.save(modelo, f"{destino}.pt")
+    salvar_json({"entidades": fabrica.entity_to_id, "relacoes": fabrica.relation_to_id}, f"{destino}_mapas.json")
+    return nota_kge(modelo, fabrica.entity_to_id, fabrica.relation_to_id), info
+
+
 def avaliar(args):
-    configuracao = BASES[args.base]
-    pasta = os.path.join(configuracao["pasta"], "rapido") if args.rapido else configuracao["pasta"]
+    base = BASES[args.base]
+    pasta = os.path.join(base["pasta"], "rapido") if args.rapido else base["pasta"]
     modelos = os.path.join(pasta, "modelos")
     os.makedirs(modelos, exist_ok=True)
     notas = sugestao.ler_notas()
-    fora = set(sugestao.ler_json(os.path.join(RAIZ, "results", "experimento5g_resultados.json"))["fora_das_medidas"])
+    fora = set(ler_json(os.path.join(RAIZ, "results", "experimento5g_resultados.json"))["fora_das_medidas"])
     propostas = sugestao.triplas_do_texto(notas, GRAFO_DA_LLM)
     por_nota = propostas if args.base == "llm" else sugestao.triplas_das_anotacoes(notas)
-    print(f"Grafo inicial: {configuracao['nome']}")
+    print(f"Grafo inicial: {base['nome']}")
 
     for k in ([1] if args.rapido else range(1, grafo.PARTES + 1)):
         print(f"\n== Parte {k} como prontuários novos", flush=True)
-        triplas, vizinhos, numeros, conteudo = preparar_parte(k, notas, por_nota, propostas, fora, args.base)
+        inicial, numeros, conteudo = preparar_parte(k, notas, por_nota, propostas, fora, args.base)
         grupos = collections.Counter(l["grupo"] for n in numeros.values() for l in n["links"])
-        print(f"   {len(triplas)} ligações no grafo inicial; {len(numeros)} notas novas; propostas: {dict(grupos)};"
+        print(f"   {len(inicial.triplas)} ligações no grafo inicial; {len(numeros)} notas novas;"
+              f" propostas: {dict(grupos)};"
               f" candidatos a complemento: {sum(len(n['candidatos']) for n in numeros.values())}")
-        retreino.salvar_json({"parte": k, "notas": numeros}, caminho(pasta, "base", k))
-
-        for regra, nota in notas_das_regras(vizinhos).items():
-            retreino.salvar_json({"tecnica": regra, "parte": k, "notas": dar_notas(nota, conteudo, numeros)},
-                                 caminho(pasta, regra, k))
-
+        salvar_json({"parte": k, "notas": numeros}, caminho(pasta, "base", k))
+        for regra, nota in notas_das_regras(inicial.vizinhos).items():
+            salvar_json({"tecnica": regra, "parte": k, "notas": dar_notas(nota, conteudo, numeros)},
+                        caminho(pasta, regra, k))
         for tecnica in TECNICAS:
-            arquivo = caminho(pasta, tecnica, k)
+            arquivo, inicio = caminho(pasta, tecnica, k), time.time()
             if os.path.exists(arquivo):
                 continue
-            inicio = time.time()
-            if tecnica == "Node2Vec":
-                indice, vetores = sugestao.treinar_node2vec(triplas, k, 1 if args.rapido else sugestao.N2V_EPOCAS)
-                np.savez_compressed(os.path.join(modelos, f"Node2Vec_parte{k}.npz"), ids=np.array(list(indice)), vetores=vetores)
-                nota, info = nota_node2vec(indice, vetores), {}
-            else:
-                modelo, fabrica, info = sugestao.treinar_kge(triplas, configuracao["grafo"], tecnica, k,
-                                                             20 if args.rapido else retreino.MAX_EPOCAS, 1 if args.rapido else 3)
-                torch.save(modelo, os.path.join(modelos, f"{tecnica}_parte{k}.pt"))
-                retreino.salvar_json({"entidades": fabrica.entity_to_id, "relacoes": fabrica.relation_to_id},
-                                     os.path.join(modelos, f"{tecnica}_parte{k}_mapas.json"))
-                nota = nota_kge(modelo, fabrica)
-            resultado = dar_notas(nota, conteudo, numeros)
-            retreino.salvar_json({"tecnica": tecnica, "parte": k, "info": info, "notas": resultado}, arquivo)
+            nota, info = treinar_tecnica(tecnica, inicial.triplas, k, base["grafo"], modelos, args.rapido)
+            salvar_json({"tecnica": tecnica, "parte": k, "info": info, "notas": dar_notas(nota, conteudo, numeros)},
+                        arquivo)
             print(f"   {tecnica:10s} {time.time() - inicio:7.1f} s", flush=True)
-    comparar(pasta, os.path.join(pasta, "resultados.json") if args.rapido else configuracao["saida"])
+    comparar(pasta, os.path.join(pasta, "resultados.json") if args.rapido else base["saida"])
 
 
 # A tabela
@@ -246,123 +260,155 @@ def manter(notas, fracao, gerador):
 
 
 def carregar_resultados(pasta):
+    """{nota: ligações e candidatos} e {técnica: {nota: notas deles}}, com o que já foi salvo."""
     base, por_tecnica = {}, collections.defaultdict(dict)
     for arquivo in sorted(glob.glob(os.path.join(pasta, "*_parte*.json"))):
-        d = sugestao.ler_json(arquivo)
-        if "tecnica" in d:
-            por_tecnica[d["tecnica"]].update(d["notas"])
-        else:
-            base.update(d["notas"])
+        d = ler_json(arquivo)
+        (por_tecnica[d["tecnica"]] if "tecnica" in d else base).update(d["notas"])
     return base, por_tecnica
 
 
-def comparar(pasta, destino):
-    base, por_tecnica = carregar_resultados(pasta)
-    notas = sorted(base)
-    gerador = np.random.default_rng(0)
+def reamostrar(posicao, notas, gerador):
+    """Os índices das ligações em cada sorteio das notas, com reposição. posicao: (nota, índice na nota) de cada uma."""
+    da_nota = {a: [] for a in notas}
+    for i, (a, _) in enumerate(posicao):
+        da_nota[a].append(i)
+    indices = [np.array(da_nota[a], dtype=int) for a in notas]
+    return [np.concatenate([indices[i] for i in sorteio])
+            for sorteio in gerador.integers(0, len(notas), (REAMOSTRAS, len(notas)))]
 
-    # Índices das ligações avaliáveis, por nota, em ordem
-    certas, de_nota, posicao = [], [], []
-    grupos = collections.Counter()
-    certas_grupo = collections.Counter()
-    for i, a in enumerate(notas):
-        for j, l in enumerate(base[a]["links"]):
-            grupos[l["grupo"]] += 1
-            certas_grupo[l["grupo"]] += l["certa"]
-            if l["grupo"] == "avaliavel":
-                certas.append(l["certa"])
-                de_nota.append(i)
-                posicao.append((a, j))
-    certas, de_nota = np.array(certas), np.array(de_nota)
-    total = sum(grupos.values())
-    print(f"\n== {len(notas)} prontuários novos, {total} ligações propostas")
-    for g in ("ja no grafo", "avaliavel", "conceito novo"):
-        print(f"   {g:14s} {grupos[g] / total:6.1%} das ligações; {certas_grupo[g] / grupos[g]:6.1%} batem com as anotações")
 
-    def fluxo(mantidas):
-        """Confirmadas e encontradas no fluxo inteiro, com as ligações avaliáveis mantidas (conjunto de (nota, índice))."""
+class Propostas:
+    """As ligações propostas para os prontuários novos. posicao: (nota, índice na nota) de cada ligação avaliável."""
+
+    def __init__(self, base):
+        self.base, self.notas = base, sorted(base)
+        self.posicao = [(a, j) for a in self.notas for j, l in enumerate(base[a]["links"]) if l["grupo"] == "avaliavel"]
+        self.certas = np.array([base[a]["links"][j]["certa"] for a, j in self.posicao])
+
+    def grupos(self):
+        """{grupo: fração das ligações e quantas delas batem com as anotações}."""
+        certas = collections.defaultdict(list)
+        for a in self.notas:
+            for l in self.base[a]["links"]:
+                certas[l["grupo"]].append(l["certa"])
+        total = sum(map(len, certas.values()))
+        return {g: {"fracao": len(c) / total, "batem": sum(c) / len(c)} for g, c in certas.items()}
+
+    def fluxo(self, mantidas):
+        """Confirmadas e encontradas no fluxo inteiro, com as ligações avaliáveis mantidas: um conjunto de posições."""
         confirmadas = aceitas = encontradas = gabarito = 0
-        for a in notas:
+        for a in self.notas:
             achados = set()
-            for j, l in enumerate(base[a]["links"]):
+            for j, l in enumerate(self.base[a]["links"]):
                 if l["grupo"] != "avaliavel" or (a, j) in mantidas:
                     aceitas += 1
                     confirmadas += l["certa"]
                     achados.update(l["achados"])
             encontradas += len(achados)
-            gabarito += base[a]["gabarito"]
+            gabarito += self.base[a]["gabarito"]
         return confirmadas / aceitas, encontradas / gabarito
 
-    todas = set(posicao)
-    confirmadas_antes, encontradas_antes = fluxo(todas)
-    saida = {"prontuarios": len(notas), "ligacoes": total, "grupos": {g: {"fracao": grupos[g] / total, "batem": certas_grupo[g] / grupos[g]} for g in grupos},
-             "antes_do_filtro": {"confirmadas": confirmadas_antes, "encontradas": encontradas_antes}, "tecnicas": {}}
-    print(f"   antes do filtro: {confirmadas_antes:.1%} confirmadas, {encontradas_antes:.1%} encontradas")
+    def complemento_ao_acaso(self):
+        """Quantos dos pares candidatos batem com as anotações."""
+        certos = [bool(c["achados"]) for a in self.notas for c in self.base[a]["candidatos"]]
+        return statistics.fmean(certos) if certos else None
 
-    indices_por_nota = [np.flatnonzero(de_nota == i) for i in range(len(notas))]
-    sorteios = gerador.integers(0, len(notas), (REAMOSTRAS, len(notas)))
-    linhas = {}
-    for tecnica, resultado in por_tecnica.items():
-        if set(resultado) != set(notas):
+
+def medir_filtro(propostas, resultado, amostras, gerador):
+    """O AUC das notas de uma técnica nas ligações avaliáveis e o efeito de manter só as de maior nota."""
+    certas = propostas.certas
+    notas = np.array([resultado[a]["links"][j] for a, j in propostas.posicao], dtype=float)
+    baixo, alto = np.percentile([auc(certas[i], notas[i]) for i in amostras], [2.5, 97.5])
+    cortes = {}
+    for c in CORTES:
+        mantidas = manter(notas, c, gerador)
+        confirmadas, encontradas = propostas.fluxo({propostas.posicao[i] for i in mantidas})
+        cortes[str(c)] = {"batem": float(certas[mantidas].mean()),
+                          "certas_mantidas": float(certas[mantidas].sum() / certas.sum()),
+                          "fluxo_confirmadas": confirmadas, "fluxo_encontradas": encontradas}
+    return {"auc": float(auc(certas, notas)), "intervalo_auc": [float(baixo), float(alto)], "cortes": cortes}
+
+
+def medir_complemento(propostas, resultado, gerador):
+    """As ligações que a técnica sugere entre os pares candidatos, as de maior nota de cada prontuário."""
+    soma = collections.Counter()
+    for a in propostas.notas:
+        links, candidatos = propostas.base[a]["links"], propostas.base[a]["candidatos"]
+        faltam = set(range(propostas.base[a]["gabarito"])).difference(*(l["achados"] for l in links))
+        soma["faltavam"] += len(faltam)
+        if not candidatos:
             continue
-        s = np.array([resultado[a]["links"][j] for a, j in posicao], dtype=float)
-        valor = auc(certas, s)
-        amostras = []
-        for sorteio in sorteios:
-            idx = np.concatenate([indices_por_nota[i] for i in sorteio])
-            amostras.append(auc(certas[idx], s[idx]))
-        baixo, alto = np.percentile(amostras, [2.5, 97.5])
-        r = {"auc": float(valor), "intervalo_auc": [float(baixo), float(alto)], "cortes": {}}
-        for c in CORTES:
-            m = manter(s, c, gerador)
-            mantidas = {posicao[i] for i in m}
-            confirmadas, encontradas = fluxo(mantidas)
-            r["cortes"][str(c)] = {"batem": float(certas[m].mean()), "certas_mantidas": float(certas[m].sum() / certas.sum()),
-                                   "fluxo_confirmadas": confirmadas, "fluxo_encontradas": encontradas}
+        notas = np.array(resultado[a]["candidatos"], dtype=float)
+        sugeridos = np.lexsort((gerador.random(len(candidatos)), -notas))[:SUGESTOES_POR_NOTA]
+        achados = [candidatos[i]["achados"] for i in sugeridos]
+        certos = sum(map(bool, achados))
+        soma.update(sugeridas=len(sugeridos), acertos=certos, com_acerto=certos > 0,
+                    recuperadas=len(faltam.intersection(itertools.chain(*achados))))
+    return {"precisao": soma["acertos"] / soma["sugeridas"],
+            "notas_com_acerto": soma["com_acerto"] / len(propostas.notas),
+            "faltantes_recuperadas": soma["recuperadas"] / soma["faltavam"]}
 
-        sugeridas = acertos = com_acerto = recuperados = faltavam = 0
-        for a in notas:
-            cand = base[a]["candidatos"]
-            achados_llm = set().union(*(set(l["achados"]) for l in base[a]["links"])) if base[a]["links"] else set()
-            faltam = set(range(base[a]["gabarito"])) - achados_llm
-            faltavam += len(faltam)
-            if not cand:
-                continue
-            ordem = np.lexsort((gerador.random(len(cand)), -np.array(resultado[a]["candidatos"], dtype=float)))[:SUGESTOES_POR_NOTA]
-            achados = set().union(*(set(cand[i]["achados"]) for i in ordem))
-            certos = sum(bool(cand[i]["achados"]) for i in ordem)
-            sugeridas += len(ordem)
-            acertos += certos
-            com_acerto += certos > 0
-            recuperados += len(achados & faltam)
-        r["complemento"] = {"precisao": acertos / sugeridas, "notas_com_acerto": com_acerto / len(notas),
-                            "faltantes_recuperadas": recuperados / faltavam}
-        linhas[tecnica] = r
-    saida["tecnicas"] = linhas
 
-    candidatos = sum(len(base[a]["candidatos"]) for a in notas)
-    certos_candidatos = sum(bool(c["achados"]) for a in notas for c in base[a]["candidatos"])
-    saida["complemento_ao_acaso"] = certos_candidatos / candidatos if candidatos else None
-    ordem = sorted(linhas, key=lambda t: -linhas[t]["auc"])
-    print(f"\n== Filtro nas {len(certas)} ligações avaliáveis ({certas.mean():.1%} batem com as anotações)")
+def imprimir_filtro(propostas, saida):
+    tecnicas, antes = saida["tecnicas"], saida["antes_do_filtro"]
+    ordem = sorted(tecnicas, key=lambda t: -tecnicas[t]["auc"])
+    print(f"\n== Filtro nas {len(propostas.certas)} ligações avaliáveis ({propostas.certas.mean():.1%} batem com as"
+          f" anotações)")
     print(f"   {'':20s}{'AUC':>7s}{'intervalo de 95%':>18s}" + "".join(f"{f'mantendo {c:.0%}':>26s}" for c in CORTES))
     print(f"   {'':45s}" + "".join(f"{'batem | certas mantidas':>26s}" for _ in CORTES))
     for t in ordem:
-        r = linhas[t]
+        r = tecnicas[t]
         intervalo = f"{r['intervalo_auc'][0]:.3f} a {r['intervalo_auc'][1]:.3f}"
-        colunas = [f"{r['cortes'][str(c)]['batem']:.1%} | {r['cortes'][str(c)]['certas_mantidas']:.1%}" for c in CORTES]
+        colunas = [f"{c['batem']:.1%} | {c['certas_mantidas']:.1%}" for c in r["cortes"].values()]
         print(f"   {t:20s}{r['auc']:7.3f}{intervalo:>18s}" + "".join(f"{coluna:>26s}" for coluna in colunas))
-    print(f"\n== Fluxo inteiro mantendo 50% das avaliáveis (antes: {confirmadas_antes:.1%} confirmadas, {encontradas_antes:.1%} encontradas)")
+    print(f"\n== Fluxo inteiro mantendo 50% das avaliáveis (antes: {antes['confirmadas']:.1%} confirmadas,"
+          f" {antes['encontradas']:.1%} encontradas)")
     for t in ordem:
-        c = linhas[t]["cortes"]["0.5"]
+        c = tecnicas[t]["cortes"]["0.5"]
         print(f"   {t:20s}{c['fluxo_confirmadas']:8.1%} confirmadas{c['fluxo_encontradas']:8.1%} encontradas")
-    print(f"\n== Complemento: {SUGESTOES_POR_NOTA} sugestões por nota, entre {candidatos} pares (ao acaso: {saida['complemento_ao_acaso']:.1%} batem)")
-    for t in sorted(linhas, key=lambda t: -linhas[t]["complemento"]["precisao"]):
-        c = linhas[t]["complemento"]
+
+
+def imprimir_complemento(propostas, saida):
+    candidatos = sum(len(propostas.base[a]["candidatos"]) for a in propostas.notas)
+    print(f"\n== Complemento: {SUGESTOES_POR_NOTA} sugestões por nota, entre {candidatos} pares"
+          f" (ao acaso: {saida['complemento_ao_acaso']:.1%} batem)")
+    por_tecnica = {t: r["complemento"] for t, r in saida["tecnicas"].items()}
+    for t, c in sorted(por_tecnica.items(), key=lambda item: -item[1]["precisao"]):
         print(f"   {t:20s}{c['precisao']:7.1%} batem | notas com acerto {c['notas_com_acerto']:6.1%}"
               f" | das ligações que a LLM perdeu, recuperou {c['faltantes_recuperadas']:6.1%}")
-    retreino.salvar_json(saida, destino)
-    print(f"\nResultados em {os.path.relpath(destino, RAIZ)}")
+
+
+def comparar(pasta, destino):
+    base, por_tecnica = carregar_resultados(pasta)
+    propostas, gerador = Propostas(base), np.random.default_rng(0)
+    grupos, total = propostas.grupos(), sum(len(n["links"]) for n in base.values())
+    print(f"\n== {len(base)} prontuários novos, {total} ligações propostas")
+    for g in ("ja no grafo", "avaliavel", "conceito novo"):
+        print(f"   {g:14s} {grupos[g]['fracao']:6.1%} das ligações; {grupos[g]['batem']:6.1%} batem com as anotações")
+    confirmadas, encontradas = propostas.fluxo(set(propostas.posicao))
+    print(f"   antes do filtro: {confirmadas:.1%} confirmadas, {encontradas:.1%} encontradas")
+
+    amostras, tecnicas = reamostrar(propostas.posicao, propostas.notas, gerador), {}
+    for tecnica, resultado in por_tecnica.items():
+        if set(resultado) == set(base):
+            tecnicas[tecnica] = medir_filtro(propostas, resultado, amostras, gerador)
+            tecnicas[tecnica]["complemento"] = medir_complemento(propostas, resultado, gerador)
+    saida = {"prontuarios": len(base), "ligacoes": total, "grupos": grupos,
+             "antes_do_filtro": {"confirmadas": confirmadas, "encontradas": encontradas}, "tecnicas": tecnicas,
+             "complemento_ao_acaso": propostas.complemento_ao_acaso()}
+    imprimir_filtro(propostas, saida)
+    imprimir_complemento(propostas, saida)
+    salvar_json(saida, destino)
+    print(f"\nResultados em {relativo(destino)}")
+
+
+def comparar_notas(certas, de_a, de_l, amostras):
+    """O AUC de uma técnica treinada nas anotações e no grafo da LLM, e a diferença entre os dois."""
+    auc_a, auc_l = auc(certas, de_a), auc(certas, de_l)
+    diferencas = [auc(certas[i], de_a[i]) - auc(certas[i], de_l[i]) for i in amostras]
+    return {"auc_anotacoes": float(auc_a), "auc_llm": float(auc_l), "diferenca": float(auc_a - auc_l),
+            "intervalo": [float(v) for v in np.percentile(diferencas, [2.5, 97.5])]}
 
 
 def comparar_bases():
@@ -370,35 +416,22 @@ def comparar_bases():
     grafo."""
     (base_a, tecnicas_a), (base_l, tecnicas_l) = (carregar_resultados(BASES[b]["pasta"]) for b in ("anotacoes", "llm"))
     notas = sorted(set(base_a) & set(base_l))
-    posicoes = []
-    for a in notas:
-        assert len(base_a[a]["links"]) == len(base_l[a]["links"]), "as ligações propostas deveriam ser as mesmas"
-        posicoes += [(a, j) for j, (x, y) in enumerate(zip(base_a[a]["links"], base_l[a]["links"]))
-                     if x["grupo"] == y["grupo"] == "avaliavel"]
-    certas = np.array([base_a[a]["links"][j]["certa"] for a, j in posicoes])
-    indice_da_nota = {a: i for i, a in enumerate(notas)}
-    de_nota = np.array([indice_da_nota[a] for a, _ in posicoes])
-    indices = [np.flatnonzero(de_nota == i) for i in range(len(notas))]
-    sorteios = np.random.default_rng(0).integers(0, len(notas), (REAMOSTRAS, len(notas)))
-    print(f"\n== As duas bases nas mesmas {len(posicoes)} ligações ({certas.mean():.1%} batem com as anotações)")
+    links = {a: list(zip(base_a[a]["links"], base_l[a]["links"], strict=True)) for a in notas}
+    posicao = [(a, j) for a in notas for j, (x, y) in enumerate(links[a]) if x["grupo"] == y["grupo"] == "avaliavel"]
+    certas = np.array([base_a[a]["links"][j]["certa"] for a, j in posicao])
+    amostras = reamostrar(posicao, notas, np.random.default_rng(0))
+    print(f"\n== As duas bases nas mesmas {len(posicao)} ligações ({certas.mean():.1%} batem com as anotações)")
     print(f"   {'':20s}{'AUC anotações':>15s}{'AUC grafo da LLM':>18s}{'diferença':>11s}{'intervalo de 95%':>20s}")
-    saida = {"ligacoes": len(posicoes), "batem": float(certas.mean()), "tecnicas": {}}
+    saida = {"ligacoes": len(posicao), "batem": float(certas.mean()), "tecnicas": {}}
     for t in [*TECNICAS, *REGRAS]:
-        s_a = np.array([tecnicas_a[t][a]["links"][j] for a, j in posicoes], dtype=float)
-        s_l = np.array([tecnicas_l[t][a]["links"][j] for a, j in posicoes], dtype=float)
-        diferencas = []
-        for sorteio in sorteios:
-            idx = np.concatenate([indices[i] for i in sorteio])
-            diferencas.append(auc(certas[idx], s_a[idx]) - auc(certas[idx], s_l[idx]))
-        baixo, alto = np.percentile(diferencas, [2.5, 97.5])
-        saida["tecnicas"][t] = {"auc_anotacoes": float(auc(certas, s_a)), "auc_llm": float(auc(certas, s_l)),
-                                "diferenca": float(auc(certas, s_a) - auc(certas, s_l)), "intervalo": [float(baixo), float(alto)]}
-        r = saida["tecnicas"][t]
-        intervalo = f"{baixo:+.3f} a {alto:+.3f}"
+        de_a, de_l = (np.array([tecnicas[t][a]["links"][j] for a, j in posicao], dtype=float)
+                      for tecnicas in (tecnicas_a, tecnicas_l))
+        r = saida["tecnicas"][t] = comparar_notas(certas, de_a, de_l, amostras)
+        intervalo = "{:+.3f} a {:+.3f}".format(*r["intervalo"])
         print(f"   {t:20s}{r['auc_anotacoes']:15.3f}{r['auc_llm']:18.3f}{r['diferenca']:+11.3f}{intervalo:>20s}")
     print("   (diferença positiva: treinar nas anotações separa melhor)")
-    retreino.salvar_json(saida, SAIDA_COMPARACAO)
-    print(f"\nResultados em {os.path.relpath(SAIDA_COMPARACAO, RAIZ)}")
+    salvar_json(saida, SAIDA_COMPARACAO)
+    print(f"\nResultados em {relativo(SAIDA_COMPARACAO)}")
 
 
 def main():
@@ -412,10 +445,7 @@ def main():
     partes.add_parser("comparar", help="as tabelas finais, com o que já foi salvo")
     args = argumentos.parse_args()
 
-    sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
-    logging.getLogger("pykeen").setLevel(logging.ERROR)
-    logging.getLogger("torch_max_mem").setLevel(logging.ERROR)
-    warnings.filterwarnings("ignore", category=UserWarning)
+    preparar_terminal()
     torch.set_num_threads(args.threads)
     print(f"PyKEEN {pykeen.get_version()} | PyTorch {torch.__version__} | {args.threads} núcleos")
     if args.parte == "avaliar":
